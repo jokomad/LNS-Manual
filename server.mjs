@@ -1,739 +1,612 @@
-// Koyeb grid-bot service: opens futures grid bots on a symbol, watches the
-// combined PnL of every bot it owns, and closes the whole book when it is in
-// profit. Bot ids live in Upstash; PnL never leaves memory.
+// Local control server for the Bybit grid-bot workflow (port 2354).
+// Boot: close only the instance that owns our DevTools port, start a fresh one
+// via THORIUM.BAT, wait for the trade page in the NORMAL window, then stop and
+// wait for a manual login if the session is not signed in.
 import http from 'node:http';
-import crypto from 'node:crypto';
+import { spawn, execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { closeBrowser, createTarget, closeTarget, listTargets, getBrowserContexts, evaluateTarget } from './lib/cdp.mjs';
 
 const CONFIG = {
-  port: Number(process.env.PORT || 8000),
-  bybitBase: process.env.BYBIT_BASE || 'https://api.bybit.com',
-  key: process.env.BYBIT_KEY || '',
-  secret: process.env.BYBIT_SECRET || '',
-  recv: process.env.RECV_WINDOW || '20000',
-  auth: process.env.AUTH_TOKEN || '',
-  killAuth: process.env.KILL_TOKEN || '',
-  upstashUrl: process.env.UPSTASH_URL || '',
-  upstashToken: process.env.UPSTASH_TOKEN || '',
-  botsKey: process.env.BOTS_KEY || 'bots',
-  investment: process.env.INVESTMENT || '30',
-  leverage: process.env.LEVERAGE || '5',
-  grids: Number(process.env.GRIDS || 100),
-  downPct: Number(process.env.BAND_DOWN_PCT || 50),
-  upPct: Number(process.env.BAND_UP_PCT || 50),
-  gridType: Number(process.env.GRID_TYPE || 2),
-  mode: Number(process.env.DEFAULT_MODE || 1),
-  threshold: Number(process.env.THRESHOLD || 0.1),
-  maxBots: Number(process.env.MAX_BOTS || 50),
-  perSec: Number(process.env.CALLS_PER_SEC || 8),
-  tpPct: process.env.TAKE_PROFIT_PCT || '',
-  slPct: process.env.STOP_LOSS_PCT || '',
-  mock: process.env.MOCK === '1',
-  lockKey: process.env.LOCK_KEY || 'lock:grid-server',
-  lockLeaseMs: Number(process.env.LOCK_LEASE_MS || 180000),
-  lockRefreshMs: Number(process.env.LOCK_REFRESH_MS || 60000),
-  standbyRetryMs: Number(process.env.STANDBY_RETRY_MS || 20000),
+  port: 2354,
+  bat: 'D:\\LNS-Manager\\Thorium_Bybit\\THORIUM.BAT',
+  portableDir: 'D:\\LNS-Manager\\Thorium_Bybit',
+  exeName: 'thorium.exe',
+  debugPort: 9333,
+  startUrl: 'https://www.bybit.com/en/trade/usdt/BTCUSDT',
+  urlMatch: '/trade/usdt/BTCUSDT',
+  loginPollMs: 5000,
 };
 
-const MODES = { neutral: 1, long: 2, short: 3 };
-const MODE_NAMES = { 1: 'neutral', 2: 'long', 3: 'short' };
-// grid_mode -> Bybit direction field (neutral uses 3, as the live manager does).
-const DIRECTION = { 1: 3, 2: 1, 3: 2 };
-// Exact terminal names returned in detail.status. A bot in any of these is gone.
-const TERMINAL_STATUSES = new Set([
-  'FUTURE_GRID_STATUS_TERMINATED', 'FUTURE_GRID_STATUS_CLOSED', 'FUTURE_GRID_STATUS_COMPLETED',
-  'FUTURE_GRID_STATUS_CANCELED', 'FUTURE_GRID_STATUS_CANCELLED', 'FUTURE_GRID_STATUS_FAILED',
-  'FUTURE_GRID_STATUS_STOPPED', 'FUTURE_GRID_STATUS_REJECTED',
-  'TERMINATED', 'CLOSED', 'COMPLETED', 'CANCELED', 'CANCELLED', 'FAILED', 'STOPPED', 'REJECTED',
-]);
-const ALREADY_CLOSED = /(not found|not exist|does not exist|no such|already closed|been closed|closed|terminated|completed|canceled|cancelled|invalid status|invalid bot|bot status)/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const round4 = (n) => Math.round(n * 1e4) / 1e4;
-
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const state = {
-  bots: new Map(),
-  combined: 0,
-  realised: 0,
-  complete: false,
-  updatedAt: 0,
-  killing: false,
-  killQueued: false,
-  lastKill: null,
-  standby: false,
-  lockHolder: null,
-  startedAt: Date.now(),
+  startedAt: new Date().toISOString(),
+  lastError: null,
+  pageReady: null,
+  loggedIn: null,
+  tradeTarget: null,
+  pnl: null,
 };
+let watchingLogin = false;
 
-function log(...args) { console.log(new Date().toISOString(), ...args); }
-
-// Creates are serialised: a burst of taps queues instead of fanning out into
-// 50 parallel POSTs, and every queued create still pays the pacing gap.
-let createChain = Promise.resolve();
-function serial(fn) {
-  const run = createChain.then(fn, fn);
-  createChain = run.catch(() => {});
-  return run;
+async function debugJson(path) {
+  const res = await fetch('http://127.0.0.1:' + CONFIG.debugPort + path);
+  if (!res.ok) throw new Error(path + ' -> HTTP ' + res.status);
+  return res.json();
 }
 
-// --- pacing ---------------------------------------------------------------
-// One shared clock: no two Bybit calls start closer than 1000/perSec ms.
-// This is what keeps a 50-bot sweep at ~6.25 s instead of a 50-request burst.
-let nextSlot = 0;
-async function pace(perSec) {
-  const gap = 1000 / perSec;
-  const now = Date.now();
-  const at = Math.max(now, nextSlot);
-  nextSlot = at + gap;
-  if (at > now) await sleep(at - now);
+async function tryVersion() {
+  try { return await debugJson('/json/version'); } catch { return null; }
 }
 
-// --- Upstash (REST) --------------------------------------------------------
-async function redis(cmd) {
-  const res = await fetch(CONFIG.upstashUrl, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + CONFIG.upstashToken, 'Content-Type': 'application/json' },
-    body: JSON.stringify(cmd),
-    signal: AbortSignal.timeout(10000),
+// Read-only lookup, used only to explain why a launch failed. Never kills.
+function ourPids() {
+  return new Promise((resolve) => {
+    const ps = 'Get-CimInstance Win32_Process -Filter "Name=\'' + CONFIG.exeName + '\'" | '
+      + 'Where-Object { $_.CommandLine -like \'*Thorium_Bybit*\' -and $_.CommandLine -notmatch \'--type=\' } | '
+      + 'Select-Object -ExpandProperty ProcessId';
+    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }, (err, stdout) => {
+      if (err || !stdout) return resolve([]);
+      resolve(stdout.split(/\s+/).map((s) => s.trim()).filter(Boolean));
+    });
   });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok || j.error) throw new Error('redis: ' + (j.error || res.status));
-  return j.result;
 }
 
-const store = {
-  async add(meta) {
-    if (!CONFIG.upstashUrl) return;
-    await redis(['HSET', CONFIG.botsKey, meta.id, JSON.stringify(meta)]);
-  },
-  async remove(ids) {
-    if (!CONFIG.upstashUrl || !ids.length) return;
-    await redis(['HDEL', CONFIG.botsKey, ...ids]);
-  },
-  async all() {
-    if (!CONFIG.upstashUrl) return [];
-    const flat = (await redis(['HGETALL', CONFIG.botsKey])) || [];
-    const out = [];
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      try { out.push(JSON.parse(flat[i + 1])); } catch { /* skip */ }
-    }
-    return out;
-  },
-};
-
-// --- Bybit ----------------------------------------------------------------
-// --- single-instance lease --------------------------------------------------
-// Koyeb can briefly run two containers during a deploy. Two pollers would double
-// every detail call and could fire two kills, so one instance holds a Redis lease
-// and the other serves /health and waits. The live manager guards this with a
-// drain flag; the host-level lease covers the case where a whole container exists
-// twice.
-const INSTANCE_ID = crypto.randomUUID();
-const LOCK_REFRESH_LUA = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end";
-const LOCK_RELEASE_LUA = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end";
-let lockTimer = null;
-let lastLockOkAt = 0;
-
-async function lockAcquire() {
-  if (!CONFIG.upstashUrl) return true; // local/mock: one process by definition
-  const set = await redis(['SET', CONFIG.lockKey, INSTANCE_ID, 'NX', 'PX', String(CONFIG.lockLeaseMs)]);
-  if (set === 'OK') { state.lockHolder = null; lastLockOkAt = Date.now(); return true; }
-  const holder = await redis(['GET', CONFIG.lockKey]).catch(() => null);
-  state.lockHolder = holder ? String(holder).slice(0, 8) : null;
-  return holder === INSTANCE_ID;
-}
-
-async function lockRefresh() {
-  if (!CONFIG.upstashUrl) return true;
-  const r = await redis(['EVAL', LOCK_REFRESH_LUA, '1', CONFIG.lockKey, INSTANCE_ID, String(CONFIG.lockLeaseMs)]);
-  if (Number(r) === 1) lastLockOkAt = Date.now();
-  return Number(r) === 1;
-}
-
-async function lockRelease() {
-  if (!CONFIG.upstashUrl) return;
-  await redis(['EVAL', LOCK_RELEASE_LUA, '1', CONFIG.lockKey, INSTANCE_ID]).catch(() => {});
-}
-
-async function loadStore() {
-  if (!CONFIG.upstashUrl) return;
-  const metas = await store.all();
-  state.bots.clear();
-  for (const m of metas) state.bots.set(m.id, { ...m, pnl: null, status: 'restored', lastOk: 0, unsynced: false, createdMs: Date.parse(m.created_at) || Date.now() });
-  log('store loaded:', metas.length, 'bot(s)');
-}
-
-function startHeartbeat() {
-  if (!CONFIG.upstashUrl || lockTimer) return;
-  lockTimer = setInterval(async () => {
-    try {
-      if (await lockRefresh()) return;
-      clearInterval(lockTimer); lockTimer = null;
-      state.standby = true; state.killing = false;
-      log('LOCK LOST - standing by');
-      standbyLoop();
-    } catch (e) {
-      log('WARN lock refresh failed:', e.message);
-      // If Redis stays unreachable past the lease, another instance may already
-      // have taken over. Stop acting rather than risk a second poller.
-      if (Date.now() - lastLockOkAt > CONFIG.lockLeaseMs) {
-        clearInterval(lockTimer); lockTimer = null;
-        state.standby = true; state.killing = false;
-        log('lease unverifiable past', CONFIG.lockLeaseMs + 'ms - standing by');
-        standbyLoop();
-      }
-    }
-  }, CONFIG.lockRefreshMs);
-  if (lockTimer.unref) lockTimer.unref();
-}
-
-async function standbyLoop() {
-  for (;;) {
-    await sleep(CONFIG.standbyRetryMs);
-    try {
-      if (!(await lockAcquire())) continue;
-      try { await loadStore(); } catch (e) {
-        log('FATAL store reload failed on takeover:', e.message);
-        await lockRelease();
-        continue;
-      }
-      state.standby = false;
-      log('lease acquired - resuming');
-      startHeartbeat();
-      return;
-    } catch (e) { log('WARN standby acquire failed:', e.message); }
+async function waitPortDown(ms = 20000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (!(await tryVersion())) return true;
+    await sleep(300);
   }
+  return !(await tryVersion());
 }
 
-function sign(ts, payload) {
-  return crypto.createHmac('sha256', CONFIG.secret).update(ts + CONFIG.key + CONFIG.recv + payload).digest('hex');
+// Only an instance answering on our DevTools port is ours to close.
+async function closeExisting() {
+  if (!(await tryVersion())) return { closed: false, reason: 'nothing on ' + CONFIG.debugPort };
+  log('closing running instance via DevTools');
+  try { await closeBrowser(CONFIG.debugPort); } catch (err) { log('cdp close failed:', err.message); }
+  if (await waitPortDown(20000)) {
+    state.pageReady = null;
+    state.loggedIn = null;
+    state.tradeTarget = null;
+    log('closed');
+    return { closed: true };
+  }
+  return { closed: false, reason: 'DevTools port still open after close' };
 }
 
-// --- server time ----------------------------------------------------------
-// Bybit rejects a request whose timestamp is more than recv_window from its
-// clock (retCode 10002). Host clocks are usually fine, but a container with a
-// skewed clock would fail every signed call, so the offset is measured against
-// the public time endpoint and applied to every signature.
-let timeOffsetMs = 0;
-let timeSyncedAt = 0;
+async function launchViaBat() {
+  if (!existsSync(CONFIG.bat)) throw new Error('launcher not found: ' + CONFIG.bat);
+  log('starting browser via THORIUM.BAT');
+  const child = spawn('cmd.exe', ['/c', CONFIG.bat], { cwd: CONFIG.portableDir, detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    const v = await tryVersion();
+    if (v) return v;
+    await sleep(400);
+  }
+  const pids = await ourPids();
+  throw new Error('no DevTools port on ' + CONFIG.debugPort + ' after launch.'
+    + (pids.length
+      ? ' A Thorium for this profile is already running without the debug port (pid ' + pids.join(',') + '); close it and try again - this server does not kill it.'
+      : ' Check that THORIUM.BAT has --remote-debugging-port=' + CONFIG.debugPort + '.'));
+}
 
-async function syncTime(force = false) {
-  if (CONFIG.mock) return timeOffsetMs;
-  if (!force && timeSyncedAt && Date.now() - timeSyncedAt < 5 * 60 * 1000) return timeOffsetMs;
+// Pages in the normal window only. This Chromium reports a context id for the
+// default window too, so the test is 'not in the incognito context list'.
+async function normalPages() {
   try {
-    const t0 = Date.now();
-    const res = await fetch(CONFIG.bybitBase + '/v5/market/time', { signal: AbortSignal.timeout(8000) });
-    const t1 = Date.now();
-    const j = await res.json().catch(() => ({}));
-    const ms = j?.result?.timeNano ? Number(j.result.timeNano) / 1e6
-      : j?.result?.timeSecond ? Number(j.result.timeSecond) * 1000
-      : Number(j?.time || 0);
-    if (res.ok && ms > 0) {
-      const prev = timeOffsetMs;
-      timeOffsetMs = Math.round(ms - (t1 - Math.round((t1 - t0) / 2)));
-      timeSyncedAt = Date.now();
-      if (!prev || Math.abs(timeOffsetMs - prev) > 50) log('time offset', timeOffsetMs + 'ms', 'rtt', (t1 - t0) + 'ms');
+    const [targets, incognito] = await Promise.all([
+      listTargets(CONFIG.debugPort),
+      getBrowserContexts(CONFIG.debugPort),
+    ]);
+    const incognitoIds = new Set(incognito);
+    return targets.filter((t) => t.type === 'page' && !(t.browserContextId && incognitoIds.has(t.browserContextId)));
+  } catch { return []; }
+}
+
+async function incognitoCount() {
+  try {
+    const [targets, incognito] = await Promise.all([
+      listTargets(CONFIG.debugPort),
+      getBrowserContexts(CONFIG.debugPort),
+    ]);
+    const ids = new Set(incognito);
+    return targets.filter((t) => t.type === 'page' && t.browserContextId && ids.has(t.browserContextId)).length;
+  } catch { return 0; }
+}
+
+async function findTradePage() {
+  const pages = await normalPages();
+  return pages.find((p) => (p.url || '').includes(CONFIG.urlMatch)) || null;
+}
+
+async function ensureTradeTab() {
+  const found = await findTradePage();
+  if (found) { state.tradeTarget = found.targetId; return found; }
+  log('opening trade page in the normal window');
+  const created = await createTarget(CONFIG.debugPort, CONFIG.startUrl);
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    await sleep(500);
+    const page = await findTradePage();
+    if (page) { state.tradeTarget = page.targetId; return page; }
+  }
+  return null;
+}
+
+const PAGE_STATE = "(() => ({ ready: document.readyState, url: location.href, chars: document.body ? document.body.innerText.length : 0 }))()";
+
+async function waitForPageLoaded(targetId, timeoutMs = 60000) {
+  if (!targetId) return false;
+  const deadline = Date.now() + timeoutMs;
+  let prev = null;
+  let last = null;
+  while (Date.now() < deadline) {
+    try { last = await evaluateTarget(CONFIG.debugPort, targetId, PAGE_STATE); } catch { /* target busy */ }
+    const done = last && last.ready === 'complete' && last.chars > 900;
+    if (done && prev !== null && Math.abs(last.chars - prev) <= 10) {
+      await sleep(600);
+      state.pageReady = { at: new Date().toISOString(), url: last.url, chars: last.chars };
+      log('page loaded: text settled (' + last.chars + ' chars)');
+      return true;
     }
-  } catch (e) { log('WARN time sync failed:', e.message); }
-  return timeOffsetMs;
+    prev = done ? last.chars : null;
+    await sleep(700);
+  }
+  log('page did not finish loading in time');
+  return false;
 }
 
-async function call(method, path, params) {
-  const query = method === 'GET' ? new URLSearchParams(params || {}).toString() : '';
-  const payload = method === 'GET' ? query : JSON.stringify(params || {});
-  for (let attempt = 0; ; attempt++) {
-  const ts = String(Math.round(Date.now() + timeOffsetMs));
-  const headers = {
-    'X-BAPI-API-KEY': CONFIG.key,
-    'X-BAPI-SIGN': sign(ts, payload),
-    'X-BAPI-TIMESTAMP': ts,
-    'X-BAPI-RECV-WINDOW': CONFIG.recv,
+// Logged out looks like: no isLogin cookie plus visible Log In / Sign Up controls.
+// 'Assets' text is NOT usable - it also appears in the logged-out marketing menu.
+const LOGIN_STATE = String.raw`(() => {
+  const t = document.body ? document.body.innerText : '';
+  let isLogin = null;
+  for (const p of document.cookie.split(';')) { const [k, ...v] = p.trim().split('='); if (k === 'isLogin') isLogin = v.join('='); }
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const count = (re) => Array.from(document.querySelectorAll('a, button')).filter((e) => re.test(norm(e.innerText))).length;
+  return { isLogin, loginButtons: count(/^log\s*in$/i), signupButtons: count(/^sign\s*up$/i), chars: t.length };
+})()`;
+
+async function checkLogin(targetId) {
+  if (!targetId) return { loggedIn: false, reason: 'no page' };
+  try {
+    const s = await evaluateTarget(CONFIG.debugPort, targetId, LOGIN_STATE);
+    const loggedIn = s.isLogin === '1' && s.loginButtons === 0;
+    return { loggedIn, detail: s };
+  } catch (err) {
+    return { loggedIn: false, reason: err.message };
+  }
+}
+
+const BANNER_ID = 'lns-logout-banner';
+
+// Injected look of the warning. pointer-events:none keeps the page usable,
+// so the Log In button underneath can still be clicked.
+const BANNER_SHOW = String.raw`(() => {
+  const ID = 'lns-logout-banner';
+  if (document.getElementById(ID)) return 'present';
+  const el = document.createElement('div');
+  el.id = ID;
+  el.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1.2rem;background:rgba(0,0,0,0.78);pointer-events:none;font-family:system-ui,Segoe UI,Arial,sans-serif';
+  const title = document.createElement('div');
+  title.textContent = 'LOGGED OUT';
+  title.style.cssText = 'font-size:clamp(44px,8.5vw,170px);font-weight:900;letter-spacing:0.05em;color:#ff1f1f;text-shadow:0 0 30px rgba(255,0,0,0.6);line-height:1.05;text-align:center;padding:0 4vw';
+  const sub = document.createElement('div');
+  sub.textContent = 'Log in in this window - the server is waiting';
+  sub.style.cssText = 'font-size:clamp(14px,1.3vw,22px);color:#f2f2f2;opacity:0.9;padding:0 4vw;text-align:center';
+  el.appendChild(title);
+  el.appendChild(sub);
+  document.documentElement.appendChild(el);
+  return 'added';
+})()`;
+
+const BANNER_HIDE = String.raw`(() => {
+  const el = document.getElementById('lns-logout-banner');
+  if (el) { el.remove(); return 'removed'; }
+  return 'absent';
+})()`;
+
+async function showBanner(targetId) {
+  try { return await evaluateTarget(CONFIG.debugPort, targetId, BANNER_SHOW); }
+  catch (err) { return 'error: ' + err.message; }
+}
+
+async function hideBanner(targetId) {
+  try { return await evaluateTarget(CONFIG.debugPort, targetId, BANNER_HIDE); }
+  catch (err) { return 'error: ' + err.message; }
+}
+
+// Keeps the login state live after boot: shows the banner while signed out,
+// clears it as soon as a manual sign-in is detected. Never types or clicks.
+let monitoring = false;
+
+async function ensureBadge(targetId) {
+  try {
+    const alive = await evaluateTarget(CONFIG.debugPort, targetId, "!!(window.__LNS_PNL && document.getElementById('lns-pnl-badge'))");
+    if (alive) return;
+    if (!(await evaluateTarget(CONFIG.debugPort, targetId, "(() => (document.body.innerText||'').includes('Show all Futures Grid Bots'))()"))) return;
+    state.pnl = await installPnlBadge(targetId);
+  } catch { /* page busy; next tick */ }
+}
+let busy = false;
+let paused = false;
+let retryAfter = 0;
+async function loginMonitor() {
+  if (monitoring) return;
+  monitoring = true;
+  while (true) {
+    await sleep(CONFIG.loginPollMs);
+    const page = await findTradePage();
+    if (!page) continue;
+    state.tradeTarget = page.targetId;
+    const r = await checkLogin(page.targetId);
+    const was = state.loggedIn;
+    state.loggedIn = r.loggedIn;
+    if (!r.loggedIn) {
+      await showBanner(page.targetId);
+      if (was !== false) log('NOT LOGGED IN: waiting for a manual sign-in in the browser window');
+    } else {
+      if (was === false) { await hideBanner(page.targetId); log('logged in - ready'); }
+      await ensureBadge(page.targetId);
+    }
+  }
+}
+
+const BOT_BUTTON_SEL = '.integrated-order-tool-bot';
+
+const BOT_CLICK = String.raw`(() => {
+  const b = document.querySelector('.integrated-order-tool-bot');
+  if (!b) return 'no-button';
+  b.click();
+  return 'clicked';
+})()`;
+
+// The dock container always exists, so only this label proves the bot panel is
+// really open; it only renders inside that panel.
+const BOT_STATE = String.raw`(() => {
+  const t = document.body.innerText || '';
+  return { showAll: t.includes('Show all Futures Grid Bots'), button: !!document.querySelector('.integrated-order-tool-bot') };
+})()`;
+
+// Opens the Trading Bot panel in the bottom dock. A plain element click is used
+// because the control is a React span; synthetic mouse events can land before
+// its handler is bound.
+async function openTradingBot(targetId) {
+  if (!targetId) return { opened: false, reason: 'no page' };
+  try {
+    const now = await evaluateTarget(CONFIG.debugPort, targetId, BOT_STATE);
+    if (now.showAll) return { opened: true, alreadyOpen: true };
+  } catch { /* keep going */ }
+
+  const findDeadline = Date.now() + 25000;
+  let clicked = null;
+  while (Date.now() < findDeadline) {
+    try { clicked = await evaluateTarget(CONFIG.debugPort, targetId, BOT_CLICK); }
+    catch (err) { clicked = 'error: ' + err.message; }
+    if (clicked === 'clicked') break;
+    await sleep(500);
+  }
+  if (clicked !== 'clicked') {
+    log('Trading Bot button not found (' + clicked + ')');
+    return { opened: false, reason: clicked };
+  }
+
+  const openDeadline = Date.now() + 20000;
+  while (Date.now() < openDeadline) {
+    await sleep(400);
+    try {
+      const s = await evaluateTarget(CONFIG.debugPort, targetId, BOT_STATE);
+      if (s.showAll) { log('Trading Bot panel opened'); return { opened: true }; }
+    } catch { /* panel may be re-rendering */ }
+  }
+  log('Trading Bot clicked but the panel did not appear');
+  return { opened: false, reason: 'panel did not appear' };
+}
+
+// In-page live watcher. It is injected only after the Trading Bot panel is open,
+// sums the Total P&L column of EVERY row listed (not one bot, not the first),
+// repaints the badge every second, and publishes window.__LNS_PNL for the
+// server. Green = combined positive, red = combined negative.
+const PNL_SCRIPT = String.raw`(() => {
+  const ID = 'lns-pnl-badge';
+  const HEAD = 'Total P&L';
+  const parseNum = (s) => {
+    const m = String(s || '').replace(/\u00a0/g, ' ').match(/-?\d[\d,]*(?:\.\d+)?/);
+    return m ? parseFloat(m[0].replace(/,/g, '')) : null;
   };
-  if (method === 'POST') headers['Content-Type'] = 'application/json';
-  const res = await fetch(CONFIG.bybitBase + path + (query ? '?' + query : ''), {
-    method, headers, body: method === 'POST' ? payload : undefined,
-    signal: AbortSignal.timeout(15000),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (json.retCode === 10002 && attempt === 0) {
-    // Timestamp outside the window: re-measure the offset and sign once more.
-    log('retCode 10002 - resyncing time');
-    await syncTime(true);
-    continue;
-  }
-  return { status: res.status, json };
-  }
-}
-
-// Mock keeps the whole flow testable without keys: create/detail/close behave
-// like Bybit and PnL drifts upward so the kill switch can be observed.
-const mock = { bots: new Map(), seq: 0 };
-const mockApi = {
-  async price() { return 43000; },
-  async tick() { return '0.01'; },
-  async create(body) {
-    mock.seq += 1;
-    const id = String(900000000000000000n + BigInt(mock.seq));
-    mock.bots.set(id, { pnl: 0 });
-    log('mock create', body.symbol, 'mode=' + body.grid_mode, 'dir=' + body.direction, body.min_price + '-' + body.max_price);
-    return { json: { retCode: 0, result: { status_code: 200, bot_id: id, check_code: 'FGRID_CHECK_CODE_SUCCESS' } } };
-  },
-  async detail(id) {
-    // A real exchange still holds bots this process did not create, e.g. after a
-    // restart. Synthesise them so the store-restore path is testable.
-    let b = mock.bots.get(id);
-    if (!b) { b = { pnl: 0.5 }; mock.bots.set(id, b); }
-    b.pnl += 0.005;
-    return { json: { retCode: 0, result: { detail: { bot_id: id, status: 'FUTURE_GRID_STATUS_RUNNING', pnl: b.pnl.toFixed(2), pnl_per: (b.pnl / 30).toFixed(8), realised_pnl: '0', unrealised_pnl: b.pnl.toFixed(4), total_investment: '30' } } } };
-  },
-  async close(id) {
-    if (!mock.bots.has(id)) return { json: { retCode: 10001, retMsg: 'bot not found' } };
-    mock.bots.delete(id);
-    return { json: { retCode: 0, result: { status_code: 0, bot_id: id } } };
-  },
-};
-
-const realApi = {
-  async price(symbol) {
-    const r = await call('GET', '/v5/market/tickers', { category: 'linear', symbol });
-    const last = r.json?.result?.list?.[0]?.lastPrice;
-    if (!last) throw new Error('no price for ' + symbol);
-    return Number(last);
-  },
-  async tick(symbol) {
-    const r = await call('GET', '/v5/market/instruments-info', { category: 'linear', symbol });
-    return r.json?.result?.list?.[0]?.priceFilter?.tickSize || '0.01';
-  },
-  async create(body) { return call('POST', '/v5/fgridbot/create', body); },
-  async detail(id) { return call('POST', '/v5/fgridbot/detail', { bot_id: id }); },
-  async close(id) { return call('POST', '/v5/fgridbot/close', { bot_id: id, close_type: 1 }); },
-};
-
-const api = CONFIG.mock ? mockApi : realApi;
-
-async function roundPrice(symbol, price) {
-  const tick = await api.tick(symbol);
-  const decimals = (String(tick).split('.')[1] || '').length;
-  const stepped = Math.round(price / Number(tick)) * Number(tick);
-  return stepped.toFixed(decimals);
-}
-
-function httpError(status, message) {
-  const e = new Error(message);
-  e.status = status;
-  return e;
-}
-
-// --- create ----------------------------------------------------------------
-async function createBot(symbol, modeName) {
-  if (!/^[A-Z0-9]{2,20}$/.test(symbol)) throw httpError(400, 'bad symbol');
-  // A create during a kill would join after the kill snapshot, escaping the flatten
-  // and doubling the call rate at the worst moment.
-  if (state.killing) throw httpError(409, 'kill in progress');
-  if (state.bots.size >= CONFIG.maxBots) throw httpError(409, 'max bots reached (' + CONFIG.maxBots + ')');
-  const raw = modeName === undefined || modeName === null || modeName === '' ? CONFIG.mode : modeName;
-  const mode = typeof raw === 'number' ? raw : (MODES[String(raw).toLowerCase()] ?? Number(raw));
-  if (!MODE_NAMES[mode]) throw httpError(400, 'mode must be neutral|long|short (1|2|3)');
-  if (state.bots.size === 0) state.realised = 0; // a new book starts a new cycle
-
-  await pace(CONFIG.perSec);
-  const last = await api.price(symbol);
-  // Bybit bounds (help centre): lower bound may not go below 10% of market price,
-  // upper bound may not exceed 999,999. Clamp before rounding so a create is never
-  // wasted on a range the exchange would reject.
-  const min = await roundPrice(symbol, Math.max(last * (1 - CONFIG.downPct / 100), last * 0.1));
-  const max = await roundPrice(symbol, Math.min(last * (1 + CONFIG.upPct / 100), 999999));
-  if (!(Number(min) > 0) || !(Number(max) > Number(min))) throw httpError(422, 'bad range ' + min + '-' + max + ' at price ' + last);
-  if (Number(max) < last * 1.005) throw httpError(422, 'upper bound ' + max + ' is under market*1.005 (' + last + ')');
-  const body = {
-    symbol,
-    grid_mode: mode,
-    direction: DIRECTION[mode],
-    min_price: min,
-    max_price: max,
-    cell_number: CONFIG.grids,
-    leverage: String(CONFIG.leverage),
-    grid_type: CONFIG.gridType,
-    total_investment: String(CONFIG.investment),
+  const findTable = () => {
+    for (const t of document.querySelectorAll('table')) {
+      const heads = Array.from(t.querySelectorAll('thead th, thead td')).map((h) => (h.innerText || '').replace(/\s+/g, ' ').trim());
+      if (heads.includes(HEAD)) return t;
+    }
+    return null;
   };
-  if (CONFIG.tpPct && CONFIG.slPct) {
-    body.tp_sl_type = 1;
-    body.take_profit_per = CONFIG.tpPct;
-    body.stop_loss_per = CONFIG.slPct;
-  }
+  const sample = () => {
+    const t = findTable();
+    if (!t) return { ok: false, reason: 'panel closed' };
+    const heads = Array.from(t.querySelectorAll('thead th, thead td')).map((h) => (h.innerText || '').replace(/\s+/g, ' ').trim());
+    const idx = heads.indexOf(HEAD);
+    const rows = Array.from(t.querySelectorAll('tbody tr'));
+    const vals = [];
+    let missing = 0;
+    for (const r of rows) {
+      const cells = r.querySelectorAll('td');
+      const v = cells[idx] ? parseNum(cells[idx].innerText) : null;
+      if (v === null) { missing++; continue; }
+      vals.push(v);
+    }
+    if (!vals.length) return { ok: false, reason: 'no bots listed', rows: rows.length, missing };
+    const total = vals.reduce((a, b) => a + b, 0);
+    // A total that silently skips a row is worse than no total: it is exactly the
+    // 'one bot's profit vs everyone's loss' mistake. Mark it incomplete instead.
+    return { ok: missing === 0, complete: missing === 0, count: vals.length, rows: rows.length,
+             missing, total: Math.round(total * 1e6) / 1e6 };
+  };
+  const render = (s) => {
+    let el = document.getElementById(ID);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = ID;
+      el.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;font-family:system-ui,Segoe UI,Arial,sans-serif;font-weight:800;font-size:22px;letter-spacing:0.02em;padding:10px 20px;border-radius:12px;background:rgba(10,12,16,0.84);box-shadow:0 4px 18px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.14);white-space:nowrap';
+      document.documentElement.appendChild(el);
+    }
+    if (s.ok) {
+      el.style.color = s.total >= 0 ? '#16c784' : '#ea3943';
+      el.textContent = 'Combined PnL ' + (s.total > 0 ? '+' : '') + s.total.toFixed(4) + ' USDT  ·  ' + s.count + ' bot' + (s.count === 1 ? '' : 's');
+    } else if (s.total !== undefined && s.count) {
+      el.style.color = '#f0b90b';
+      el.textContent = 'Combined PnL (partial) ' + (s.total > 0 ? '+' : '') + s.total.toFixed(4) + ' USDT  ·  ' + s.count + '/' + s.rows + ' bots';
+    } else {
+      el.style.color = '#9aa4b2';
+      el.textContent = 'Combined PnL \u2014 ' + s.reason;
+    }
+    window.__LNS_PNL = { ok: s.ok, complete: s.complete !== false, count: s.count || 0, rows: s.rows || 0,
+      missing: s.missing || 0, total: s.total, reason: s.reason || null, at: Date.now(), text: el.textContent };
+  };
+  const tick = () => {
+    try { render(sample()); }
+    catch (e) { window.__LNS_PNL = { ok: false, count: 0, reason: 'error', error: String(e), at: Date.now() }; }
+  };
+  tick();
+  if (!window.__LNS_PNL_TIMER) window.__LNS_PNL_TIMER = setInterval(tick, 1000);
+  return window.__LNS_PNL;
+})()`;
 
-  const r = await api.create(body);
-  const result = r.json?.result || {};
-  const check = result.check_code;
-  const botId = result.bot_id ? String(result.bot_id) : '';
-  // Same acceptance as the live manager, and as the docs: a live bot_id is the
-  // proof. check_code is advisory (a successful create can report UNSPECIFIED).
-  if (r.json?.retCode !== 0 || !botId || botId === '0') {
-    throw httpError(422, 'create rejected: retCode=' + r.json?.retCode + ' ' + (r.json?.retMsg || '') +
-      (check ? ' check=' + check : '') + (result.debug_msg ? ' ' + result.debug_msg : ''));
-  }
+// The panel lists only the current symbol unless this filter is on, and a
+// combined number must cover every bot, so force it on before summing.
+const SHOW_ALL_SCRIPT = String.raw`(() => {
+  const label = Array.from(document.querySelectorAll('span, label, div'))
+    .find((e) => (e.textContent || '').trim() === 'Show all Futures Grid Bots');
+  if (!label) return 'label-missing';
+  const box = (label.closest('label') ? label.closest('label').querySelector('input') : null)
+    || (label.parentElement ? label.parentElement.querySelector('input') : null);
+  if (!box) return 'input-missing';
+  if (!box.checked) { box.click(); return 'checked'; }
+  return 'already';
+})()`;
 
-  const meta = { id: botId, symbol, mode, investment: body.total_investment, created_at: new Date().toISOString() };
-  state.bots.set(meta.id, { ...meta, pnl: null, status: 'new', lastOk: 0, unsynced: false, createdMs: Date.now() });
-  if (state.killing) {
-    // A kill that began while this create was in flight snapshotted its ids before
-    // this bot existed. Flag it so the first sweep after the kill closes it.
-    state.bots.get(meta.id).needsClose = true;
-    log('created during kill, will close:', meta.id);
+async function installPnlBadge(targetId) {
+  if (!targetId) return { ok: false, reason: 'no page' };
+  try {
+    const filter = await evaluateTarget(CONFIG.debugPort, targetId, SHOW_ALL_SCRIPT);
+    if (filter === 'checked') {
+      await sleep(1500);
+      log('ticked Show all Futures Grid Bots so every bot is counted');
+    }
+    let sample = await evaluateTarget(CONFIG.debugPort, targetId, PNL_SCRIPT);
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline && (!sample || !sample.ok)) {
+      await sleep(700);
+      try { sample = await evaluateTarget(CONFIG.debugPort, targetId, 'window.__LNS_PNL || null'); } catch { /* retry */ }
+    }
+    if (sample && sample.ok) {
+      log('PnL badge live: ' + sample.count + ' bot(s), combined ' + sample.total + ' USDT');
+    } else {
+      log('PnL badge installed, idle: ' + (sample && (sample.reason || sample.error)));
+    }
+    return sample || { ok: false, reason: 'no sample' };
+  } catch (err) {
+    log('PnL badge failed:', err.message);
+    return { ok: false, reason: err.message };
   }
-  try { await store.add(meta); } catch (e) {
-    state.bots.get(meta.id).unsynced = true;
-    log('WARN store write failed for', meta.id, e.message);
-  }
-  log('created', meta.id, symbol, 'mode=' + MODE_NAMES[mode], 'range=' + min + '-' + max);
-  return { ...meta, mode: MODE_NAMES[mode], min_price: min, max_price: max, last_price: last };
 }
 
-async function drop(id, why) {
-  state.bots.delete(id);
-  try { await store.remove([id]); log('pruned', id, why); } catch (e) { log('WARN prune store failed', id, e.message); }
+async function closeBlankTabs() {
+  let pages = await normalPages();
+  if (pages.length <= 1) return pages;
+  const trade = pages.find((p) => (p.url || '').includes(CONFIG.urlMatch));
+  if (!trade) return pages;
+  state.tradeTarget = trade.targetId;
+  for (const p of pages) {
+    const blank = (p.url || '').startsWith('chrome://newtab');
+    const duplicate = p.targetId !== trade.targetId && (p.url || '').includes(CONFIG.urlMatch);
+    if (blank || duplicate) {
+      try { await closeTarget(CONFIG.debugPort, p.targetId); } catch (err) { log('tab close failed:', err.message); }
+    }
+  }
+  pages = await normalPages();
+  return pages;
 }
 
-// --- watcher ---------------------------------------------------------------
-async function sweep() {
-  if (state.standby) return;
-  const ids = [...state.bots.keys()];
-  if (!ids.length) {
-    state.combined = 0; state.complete = true; state.updatedAt = Date.now();
-    await sleep(1000);
+async function startFresh() {
+  if (busy) return { launched: false, reason: 'busy' };
+  busy = true;
+  try {
+    await closeExisting();
+    const version = await launchViaBat();
+    const page = await ensureTradeTab();
+    const loaded = await waitForPageLoaded(page ? page.targetId : null);
+    const clean = await closeBlankTabs();
+    const trade = (clean || []).find((p) => (p.url || '').includes(CONFIG.urlMatch)) || null;
+    if (trade) state.tradeTarget = trade.targetId;
+    const login = trade ? await checkLogin(trade.targetId) : { loggedIn: false };
+    state.loggedIn = login.loggedIn;
+    state.lastError = null;
+    let bot = { opened: false };
+    if (login.loggedIn && trade) {
+      bot = await openTradingBot(trade.targetId);
+      if (bot.opened) state.pnl = await installPnlBadge(trade.targetId);
+    }
+    if (!login.loggedIn && trade) await showBanner(trade.targetId);
+    loginMonitor();
+    return { launched: true, version, pages: clean, loaded, loggedIn: login.loggedIn, bot };
+  } finally {
+    busy = false;
+  }
+}
+
+async function ensureRunning() {
+  if (busy) return { launched: false, reason: 'busy' };
+  const version = await tryVersion();
+  if (!version) return startFresh();
+  const page = await ensureTradeTab();
+  const loaded = await waitForPageLoaded(page ? page.targetId : null, 20000);
+  const login = page ? await checkLogin(page.targetId) : { loggedIn: false };
+  state.loggedIn = login.loggedIn;
+  state.lastError = null;
+  const bot = login.loggedIn && page ? await openTradingBot(page.targetId) : { opened: false };
+  if (bot.opened && page) state.pnl = await installPnlBadge(page.targetId);
+  if (!login.loggedIn && page) await showBanner(page.targetId);
+  loginMonitor();
+  return { launched: false, version, pages: await normalPages(), loaded, loggedIn: login.loggedIn, bot };
+}
+
+// If the portable browser dies while the server is up (crash, task kill, someone
+// closing it), rebuild the same state: fresh browser, trade page, login check,
+// bot panel - then the tasks we add later keep running.
+const WATCHDOG_MS = 5000;
+const RETRY_MS = 30000;
+
+async function watchdogTick() {
+  if (busy || paused) return;
+  if (Date.now() < retryAfter) return;
+
+  const version = await tryVersion();
+  if (!version) {
+    log('browser is gone - starting a new one');
+    try {
+      const r = await startFresh();
+      log('recovered: loaded=' + r.loaded + ', loggedIn=' + r.loggedIn
+        + ', tradingBot=' + (r.bot && r.bot.opened ? 'open' : 'closed'));
+    } catch (err) {
+      state.lastError = String(err.message || err);
+      retryAfter = Date.now() + RETRY_MS;
+      log('recovery failed:', state.lastError, '- next attempt in ' + RETRY_MS / 1000 + 's');
+    }
     return;
   }
-  // 1 bot -> 1 call/s; 8+ bots -> 8 calls/s; the sweep lengthens, never bursts.
-  const perSec = Math.min(CONFIG.perSec, Math.max(1, ids.length));
-  let sum = 0, ok = 0;
-  for (const id of ids) {
-    if (state.killing) return;
-    await pace(perSec);
-    const bot = state.bots.get(id);
-    if (!bot) continue;
-    if (bot.unsynced && Date.now() - (bot.lastStoreTry || 0) > 10000) {
-      // The id exists on Bybit but not yet in Redis; a restart before this succeeds
-      // would orphan the bot. Retry at most every 10 s until it lands.
-      bot.lastStoreTry = Date.now();
-      try {
-        await store.add({ id: bot.id, symbol: bot.symbol, mode: bot.mode, investment: bot.investment, created_at: bot.created_at });
-        bot.unsynced = false;
-        log('store recovered', bot.id);
-      } catch (e) { log('WARN store retry failed', bot.id, e.message); }
-    }
-    if (bot.needsClose) {
-      // A close that failed once must never wait for the threshold again.
-      const c = await api.close(id).catch(() => null);
-      const cmsg = ((c?.json?.retMsg || '') + ' ' + (c?.json?.result?.debug_msg || ''));
-      const gone = c && (c.json?.retCode === 0 || Number(c.json?.result?.status_code) === 404 || ALREADY_CLOSED.test(cmsg));
-      if (gone) {
-        state.bots.delete(id);
-        try { await store.remove([id]); } catch (e) { log('WARN prune store failed', id, e.message); }
-        log('retry close ok', id);
-        continue;
-      }
-      bot.status = 'close-failed';
-      await pace(perSec);
-    }
-    try {
-      const r = await api.detail(id);
-      // The live manager re-checks after every await: a kill that started while
-      // this call was in flight may already have removed (and closed) the bot.
-      if (state.killing) return;
-      if (!state.bots.has(id)) continue;
-      const detail = r.json?.result?.detail;
-      if (r.json?.retCode === 0 && detail) {
-        bot.hadDetail = true; bot.nullChecks = 0; bot.notFound = 0;
-        const status = String(detail.status || '');
-        bot.status = status || bot.status;
-        bot.lastOk = Date.now();
-        // pnl_per is a fraction of investment with 0.01% resolution; plain pnl is
-        // rounded, which is useless when the target is 0.1 USDT across 50 bots.
-        const hasPer = detail.pnl_per !== undefined && detail.pnl_per !== null && String(detail.pnl_per).trim() !== '';
-        const per = hasPer ? Number(detail.pnl_per) : NaN;
-        const invest = Number(bot.investment || detail.total_investment || 0);
-        const realised = Number(detail.realised_pnl);
-        const unrealised = Number(detail.unrealised_pnl);
-        let pnl;
-        if (Number.isFinite(per) && invest > 0) pnl = per * invest;
-        else if (Number.isFinite(realised) && Number.isFinite(unrealised)) pnl = realised + unrealised;
-        else pnl = Number(detail.pnl);
-        if (TERMINAL_STATUSES.has(status)) {
-          // A bot that closes itself keeps its loss: bank it so the remaining
-          // open bots can never fake a positive combined figure.
-          if (Number.isFinite(pnl)) state.realised = round4(state.realised + pnl);
-          await drop(id, status);
-          continue;
-        }
-        if (Number.isFinite(pnl)) { bot.pnl = pnl; sum += pnl; ok += 1; }
-      } else if (r.json?.retCode === 0 && !detail) {
-        // Live-manager rules: 3 consecutive 404s proves the id is gone; a bot that
-        // never once returned a detail is a ghost and is closed defensively.
-        const code = Number(r.json?.result?.status_code || 0);
-        if (code === 404) {
-          bot.notFound = (bot.notFound || 0) + 1;
-          bot.status = 'not-found ' + bot.notFound + '/3';
-          if (bot.notFound >= 3) { await drop(id, '404 x3'); continue; }
-        } else {
-          bot.nullChecks = (bot.nullChecks || 0) + 1;
-          bot.status = 'uninitialised ' + bot.nullChecks + '/60';
-          const age = Date.now() - (bot.createdMs || Date.parse(bot.created_at) || Date.now());
-          if (!bot.hadDetail && bot.nullChecks >= 60 && age >= 60000) {
-            bot.ghostTries = (bot.ghostTries || 0) + 1;
-            const c = await api.close(id).catch(() => null);
-            const cmsg = ((c?.json?.retMsg || '') + ' ' + (c?.json?.result?.debug_msg || ''));
-            const gone = c && (c.json?.retCode === 0 || Number(c.json?.result?.status_code) === 404 || ALREADY_CLOSED.test(cmsg));
-            if (gone || bot.ghostTries >= 3) { await drop(id, 'ghost x' + bot.ghostTries); continue; }
-          }
-        }
-      } else if (r.json?.retCode === 10001 || /not found|does not exist/i.test(r.json?.retMsg || '')) {
-        bot.notFound = (bot.notFound || 0) + 1;
-        bot.status = 'not-found ' + bot.notFound + '/3';
-        if (bot.notFound >= 3) { await drop(id, 'not found x3'); continue; }
-      } else {
-        bot.status = 'error';
-      }
-    } catch (e) {
-      bot.status = 'error';
-    }
-  }
-  if (state.killing) return;
-  const complete = ok === ids.length && ok > 0;
-  if (complete) state.combined = round4(sum + state.realised);
-  state.complete = complete;
-  state.updatedAt = Date.now();
 
-  const cooling = state.lastKill && Date.now() - state.lastKill.at < 15000;
-  if (complete && state.combined >= CONFIG.threshold && !state.killQueued && !cooling) {
-    state.killQueued = true;
-    log('threshold hit: ' + state.combined + ' >= ' + CONFIG.threshold);
-    killAll('threshold').catch((e) => log('kill failed', e.message)).finally(() => { state.killQueued = false; });
-  }
-}
+  const page = await findTradePage();
+  if (page) return;
 
-async function watchLoop() {
-  while (true) {
-    if (state.standby) { await sleep(1000); continue; }
-    if (state.killing) { await sleep(300); continue; }
-    try { await sweep(); } catch (e) { log('sweep error', e.message); await sleep(1000); }
-  }
-}
-
-// --- kill ------------------------------------------------------------------
-async function killAll(reason) {
-  if (state.killing) throw httpError(409, 'kill already running');
-  state.killing = true;
-  const ids = [...state.bots.keys()];
-  const closed = [], failed = [];
-  let banked = 0;
-  log('kill start:', ids.length, 'bot(s), reason=' + reason);
+  log('trade page is gone - reopening');
   try {
-    for (const id of ids) {
-      await pace(CONFIG.perSec);
-      try {
-        const r = await api.close(id);
-        const res = r.json?.result || {};
-        const msg = (r.json?.retMsg || '') + ' ' + (res.debug_msg || '');
-        // Same rule as the live manager: retCode 0 confirms the close; a 404 or an
-        // already-closed/invalid-status reply means the bot is gone either way.
-        const ok = r.json?.retCode === 0 || Number(res.status_code) === 404 || ALREADY_CLOSED.test(msg);
-        if (ok) {
-          banked += Number(state.bots.get(id)?.pnl) || 0;
-          closed.push(id);
-          state.bots.delete(id);
-        } else {
-          const still = state.bots.get(id);
-          if (still) still.needsClose = true; // sweep keeps retrying until it is gone
-          failed.push({ id, error: 'retCode=' + r.json?.retCode + ' ' + (r.json?.retMsg || '') + ' status_code=' + (res.status_code ?? '') });
-        }
-      } catch (e) {
-        // A thrown close (timeout, socket reset) has no response body to inspect.
-        // Without this flag the bot waits for the threshold to be hit again, which
-        // may never happen once its PnL has been banked.
-        const still = state.bots.get(id);
-        if (still) still.needsClose = true;
-        failed.push({ id, error: e.message });
+    const p = await ensureTradeTab();
+    const loaded = await waitForPageLoaded(p ? p.targetId : null, 30000);
+    if (p) {
+      const login = await checkLogin(p.targetId);
+      state.loggedIn = login.loggedIn;
+      if (login.loggedIn) {
+        const bot = await openTradingBot(p.targetId);
+        if (bot.opened) state.pnl = await installPnlBadge(p.targetId);
       }
+      else await showBanner(p.targetId);
     }
-    if (closed.length) {
-      try { await store.remove(closed); } catch (e) { log('WARN store remove failed', e.message); }
-    }
-    state.lastKill = { at: Date.now(), reason, closed: closed.length, failed, banked: round4(banked) };
-    state.updatedAt = Date.now();
-    if (failed.length === 0) {
-      state.combined = 0;
-      state.realised = 0;
-    } else {
-      // Partial kill: the closed bots' result stays on the books, so the
-      // remaining ones cannot pretend the book is flat or green.
-      state.realised = round4(state.realised + banked);
-      state.combined = state.realised;
-    }
-    state.updatedAt = Date.now();
-    log('kill done: closed=' + closed.length + ' failed=' + failed.length);
-    return state.lastKill;
-  } finally {
-    state.killing = false;
+    log('page reopened: loaded=' + loaded);
+  } catch (err) {
+    log('reopen failed:', err.message);
   }
-}
-
-// --- http ------------------------------------------------------------------
-function json(res, status, body) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
-  res.end(text);
-}
-
-function bearer(req) {
-  const h = req.headers.authorization || '';
-  return h.startsWith('Bearer ') ? h.slice(7) : '';
-}
-
-function same(a, b) {
-  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
-function requireToken(req, expected) {
-  if (!expected) throw httpError(500, 'server token not configured');
-  if (!same(bearer(req), expected)) throw httpError(401, 'unauthorized');
-}
-
-async function readJson(req) {
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > 8192) throw httpError(413, 'body too large');
-    chunks.push(chunk);
-  }
-  if (!size) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw httpError(400, 'invalid json'); }
-}
-
-function statusBody() {
-  return {
-    ok: true,
-    combined: state.combined,
-    realised: state.realised,
-    complete: state.complete,
-    count: state.bots.size,
-    updatedAt: state.updatedAt,
-    ageMs: state.updatedAt ? Date.now() - state.updatedAt : null,
-    invested: [...state.bots.values()].reduce((a, b) => a + (Number(b.investment) || 0), 0),
-    threshold: CONFIG.threshold,
-    killing: state.killing,
-    standby: state.standby,
-    lockHolder: state.lockHolder,
-    timeOffsetMs: timeOffsetMs,
-    timeSyncedAt: timeSyncedAt || null,
-    lastKill: state.lastKill,
-    bots: [...state.bots.values()].map((b) => ({
-      id: b.id,
-      symbol: b.symbol,
-      mode: MODE_NAMES[b.mode] || b.mode,
-      pnl: b.pnl,
-      pnlPct: b.pnl !== null && b.pnl !== undefined && Number(b.investment) > 0
-        ? Math.round((b.pnl / Number(b.investment)) * 100 * 1000) / 1000
-        : null,
-      ageMs: b.lastOk ? Date.now() - b.lastOk : null,
-      status: b.status,
-      unsynced: b.unsynced,
-      needsClose: Boolean(b.needsClose),
-    })),
-  };
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
+  const url = new URL(req.url, 'http://127.0.0.1:' + CONFIG.port);
+  const send = (code, body) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body, null, 2));
+  };
   try {
-    if (req.method === 'GET' && url.pathname === '/health') {
-      return json(res, 200, { ok: true, bots: state.bots.size, killing: state.killing, standby: state.standby, updatedAt: state.updatedAt });
+    if (url.pathname === '/health') {
+      const version = await tryVersion();
+      return send(200, {
+        ok: !!version,
+        serverStartedAt: state.startedAt,
+        port: CONFIG.port,
+        debugPort: CONFIG.debugPort,
+        browser: version ? version.Browser : null,
+        loggedIn: state.loggedIn,
+        pageReady: state.pageReady,
+        tradeTarget: state.tradeTarget,
+        incognitoTabs: await incognitoCount(),
+        pages: (await normalPages()).map((p) => ({ title: p.title, url: p.url })),
+        lastError: state.lastError,
+      });
     }
-    if (req.method === 'GET' && url.pathname === '/status') {
-      requireToken(req, CONFIG.auth);
-      return json(res, 200, statusBody());
+    if (url.pathname === '/tabs') {
+      return send(200, { pages: (await normalPages()).map((p) => ({ title: p.title, url: p.url, id: p.targetId })) });
     }
-    if (req.method === 'POST' && url.pathname === '/bots') {
-      requireToken(req, CONFIG.auth);
-      if (state.standby) throw httpError(503, 'standby: another instance holds the lease');
-      const body = await readJson(req);
-      const symbol = String(body.symbol || '').toUpperCase();
-      const meta = await serial(() => createBot(symbol, body.mode));
-      return json(res, 200, { ok: true, bot: meta });
+    if (url.pathname === '/login') {
+      const page = await findTradePage();
+      const r = page ? await checkLogin(page.targetId) : { loggedIn: false, reason: 'no trade page' };
+      state.loggedIn = r.loggedIn;
+      return send(200, { loggedIn: r.loggedIn, detail: r.detail || null, reason: r.reason || null });
     }
-    if (req.method === 'POST' && url.pathname === '/kill') {
-      requireToken(req, CONFIG.killAuth);
-      if (state.standby) throw httpError(503, 'standby: another instance holds the lease');
-      const body = await readJson(req);
-      const out = await killAll(String(body.reason || 'manual'));
-      return json(res, 200, { ok: true, kill: out });
+    if (url.pathname === '/pnl') {
+      const page = await findTradePage();
+      let pnl = null;
+      if (page) {
+        try { pnl = await evaluateTarget(CONFIG.debugPort, page.targetId, 'window.__LNS_PNL || null'); }
+        catch (err) { pnl = { ok: false, reason: err.message }; }
+      }
+      return send(200, { pnl, loggedIn: state.loggedIn });
     }
-    if (req.method === 'GET' && url.pathname === '/') {
-      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'POST /bots', 'POST /kill'] });
+    if (url.pathname === '/launch' && req.method === 'POST') {
+      paused = false;
+      retryAfter = 0;
+      const b = await ensureRunning();
+      return send(200, { ok: true, launched: b.launched, loaded: b.loaded, loggedIn: b.loggedIn, browser: b.version ? b.version.Browser : null });
     }
-    json(res, 404, { ok: false, error: 'not found' });
-  } catch (e) {
-    json(res, e.status || 500, { ok: false, error: e.message });
+    if (url.pathname === '/restart' && req.method === 'POST') {
+      const b = await startFresh();
+      return send(200, { ok: true, restarted: true, loaded: b.loaded, loggedIn: b.loggedIn, tradingBot: b.bot, pnl: state.pnl, browser: b.version.Browser });
+    }
+    if (url.pathname === '/close' && req.method === 'POST') {
+      paused = true;
+      log('close requested - auto-recovery paused until /launch');
+      return send(200, { ok: true, ...(await closeExisting()) });
+    }
+    return send(404, { error: 'not found', routes: ['GET /health', 'GET /tabs', 'GET /login', 'POST /launch', 'POST /restart', 'POST /close'] });
+  } catch (err) {
+    state.lastError = String(err.message || err);
+    log('error:', state.lastError);
+    return send(500, { ok: false, error: state.lastError });
   }
 });
 
-// Bound how long a stalled client can hold a socket or a shutdown.
-server.headersTimeout = 10000;
-server.requestTimeout = 30000;
-server.keepAliveTimeout = 5000;
-
-async function boot() {
-  if (!CONFIG.mock) {
-    if (!CONFIG.key || !CONFIG.secret) throw new Error('BYBIT_KEY / BYBIT_SECRET missing');
-    if (!CONFIG.auth || !CONFIG.killAuth) throw new Error('AUTH_TOKEN / KILL_TOKEN missing');
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    log('port ' + CONFIG.port + ' is already in use - is the server already running?');
+    process.exit(1);
   }
-  if (CONFIG.upstashUrl) {
-    try {
-      await loadStore();
-    } catch (e) {
-      // Starting without the id set would orphan every running bot.
-      log('FATAL store unreachable at boot:', e.message);
-      throw e;
-    }
-  } else {
-    log('WARN no UPSTASH_URL - ids are memory only');
+  log('server error:', err.message);
+  process.exit(1);
+});
+
+server.listen(CONFIG.port, '127.0.0.1', async () => {
+  log('server listening on http://127.0.0.1:' + CONFIG.port);
+  setInterval(() => { watchdogTick().catch((err) => log('watchdog error:', err.message)); }, WATCHDOG_MS);
+  try {
+    const b = await startFresh();
+    log('ready: ' + (b.loaded ? 'page loaded' : 'page NOT loaded')
+      + ', ' + (b.pages ? b.pages.length : 0) + ' normal tab(s)'
+      + ', loggedIn=' + b.loggedIn + ', tradingBot=' + (b.bot && b.bot.opened ? 'open' : 'closed')
+      + ', pnl=' + (state.pnl && state.pnl.ok ? state.pnl.total + ' (' + state.pnl.count + ' bots)' : 'n/a'));
+  } catch (err) {
+    state.lastError = String(err.message || err);
+    log('boot failed:', state.lastError);
   }
-  await syncTime(true);
-  setInterval(() => { syncTime().catch(() => {}); }, 10 * 60 * 1000).unref?.();
-  if (!(await lockAcquire())) {
-    state.standby = true;
-    log('lease held by', state.lockHolder || '?', '- standby');
-    standbyLoop();
-  } else {
-    log('lease acquired:', INSTANCE_ID.slice(0, 8));
-    startHeartbeat();
-  }
-  server.listen(CONFIG.port, '0.0.0.0', () => {
-    log('listening on :' + CONFIG.port, CONFIG.mock ? '(mock)' : '(live)', 'threshold=' + CONFIG.threshold);
-    watchLoop();
-  });
-}
-
-server.on('error', (e) => { log('FATAL server error:', e.message); process.exit(1); });
-
-let shuttingDown = false;
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    log(sig, '- shutting down');
-    // Stop polling before handing the lease over: the handler waits up to 5 s for
-    // open connections, and a sweep must not call Bybit after the lease is gone.
-    state.standby = true;
-    if (lockTimer) { clearInterval(lockTimer); lockTimer = null; }
-    await lockRelease();
-    server.close(() => process.exit(0));
-    server.closeAllConnections?.();
-    setTimeout(() => process.exit(0), 5000);
-  });
-}
-
-process.on('unhandledRejection', (e) => log('unhandledRejection:', (e && e.message) || e));
-process.on('uncaughtException', (e) => { log('uncaughtException:', (e && e.stack) || e); process.exit(1); });
-
-boot().catch((e) => { log('boot failed:', e.message); process.exit(1); });
+});
