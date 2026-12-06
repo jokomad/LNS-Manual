@@ -10,138 +10,225 @@ const UI_HTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0f14">
-<title>GRID</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>GRID v2</title>
 <style>
-:root{--bg:#0b0f14;--card:#151b23;--line:#243040;--fg:#e6edf3;--dim:#8b98a9;--green:#22c55e;--red:#ef4444;--accent:#3b82f6}
-*{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.4 -apple-system,Roboto,system-ui,sans-serif;overscroll-behavior:none}
-body{display:flex;flex-direction:column;height:100vh;height:100dvh}
-header{display:flex;align-items:center;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 14px 12px;border-bottom:1px solid var(--line)}
-.pnl{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
-.meta{color:var(--dim);font-size:12px}
-button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px 12px;border-radius:10px}
-button:active{transform:scale(.98)}
-button.danger{background:#3b1417;border-color:#7f1d1d;color:#fecaca}
-button:disabled{opacity:.45}
-main{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px}
-input[type=search]{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--fg);font-size:17px;outline:none}
-input[type=search]:focus{border-color:var(--accent)}
-#results{display:flex;flex-direction:column;gap:6px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--card);border:1px solid var(--line)}
-.row b{font-variant-numeric:tabular-nums}
-.row.tap{cursor:pointer}
-.sel{padding:12px;border-radius:12px;background:var(--card);border:1px solid var(--line)}
-.sel .sym{font-size:20px;font-weight:700}
-.modes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
-#log{color:var(--dim);font-size:12px;min-height:16px}
-.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2937;color:#fff;padding:10px 16px;border-radius:999px;opacity:0;transition:.2s;pointer-events:none;max-width:90vw}
-.toast.on{opacity:1}
+:root{--ink:#e8eef6;--dim:#93a1b3;--panel:rgba(13,17,23,.94);--line:rgba(255,255,255,.12);
+--long:#16a34a;--short:#ef4444;--neutral:#eab308;--green:#22c55e;--red:#ef4444}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;
+font:15px/1.35 -apple-system,Roboto,system-ui,sans-serif;color:var(--ink)}
+button,input{font:inherit;color:var(--ink)}
+#app{position:fixed;inset:0;pointer-events:none}
+#app>*{pointer-events:auto}
+.toprow{position:absolute;left:40.8vw;top:9.17vw;width:50vw;height:6.6vw;display:flex;gap:1.1vw}
+#q{flex:1;min-width:0;height:100%;border:1px solid var(--line);border-radius:1.6vw;
+background:var(--panel);padding:0 1.6vw;font-size:3.9vw;font-weight:600;letter-spacing:.01em;outline:none}
+#q::placeholder{color:#64748b;font-weight:400}
+#q:focus{border-color:#3b82f6}
+.chip{width:6.6vw;height:6.6vw;flex:0 0 auto;border-radius:50%;border:1px solid var(--line);
+background:var(--panel);display:flex;align-items:center;justify-content:center;font-size:4vw;line-height:1;padding:0}
+.results{position:absolute;left:41.1vw;top:16.6vw;width:52vw;max-height:44vw;overflow:auto;
+background:var(--panel);border:1px solid var(--line);border-radius:1.6vw;display:none;padding:.4vw}
+.results.on{display:block}
+.r{display:flex;justify-content:space-between;gap:2vw;padding:2.2vw 1.6vw;border-radius:1.2vw;font-size:3.4vw}
+.r:active{background:rgba(59,130,246,.22)}
+.r span{color:var(--dim);font-size:3vw}
+.modes{position:absolute;left:1.94vw;right:1.94vw;top:87.8vw;height:9.17vw;display:flex;gap:1.39vw}
+.m{flex:1;border:0;border-radius:2.2vw;font-size:4.05vw;font-weight:800;letter-spacing:.06em;color:#fff;
+display:flex;align-items:center;justify-content:center;transition:transform .08s,filter .15s}
+.m:active{transform:scale(.97)}
+.m.long{background:var(--long)}
+.m.neutral{background:var(--neutral);color:#1a1206}
+.m.short{background:var(--short)}
+.pnlbox{position:absolute;left:1.94vw;right:1.94vw;top:98.9vw;height:13.3vw;
+background:var(--panel);border:1px solid var(--line);border-radius:2vw;padding:1.4vw 2.2vw;
+display:flex;flex-direction:column;justify-content:center;gap:.4vw}
+.pnl{font-size:6.1vw;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+.meta{font-size:3vw;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kill{position:absolute;left:1.94vw;right:1.94vw;top:114.4vw;height:7.5vw;border-radius:1.8vw;
+border:1px solid #7f1d1d;background:#3b1417;color:#fecaca;font-size:3.9vw;font-weight:800;letter-spacing:.08em}
+.kill.arm{background:#b91c1c;color:#fff;border-color:#ef4444}
+.bots{position:absolute;left:1.94vw;right:1.94vw;top:123.6vw;max-height:52vw;overflow:auto;display:none;
+background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding:.6vw}
+.bots.on{display:block}
+.b{display:flex;justify-content:space-between;gap:2vw;padding:1.8vw 1.6vw;font-size:3.2vw;border-radius:1.2vw}
+.b+.b{border-top:1px solid rgba(255,255,255,.06)}
+.b i{color:var(--dim);font-style:normal}
 .green{color:var(--green)}.red{color:var(--red)}
+.toast{position:absolute;left:50%;top:21vw;z-index:9;transform:translateX(-50%);max-width:86vw;
+background:#111827;border:1px solid var(--line);color:#fff;padding:2.2vw 4vw;border-radius:99px;
+font-size:3.4vw;opacity:0;transition:opacity .18s;pointer-events:none;text-align:center}
+.toast.on{opacity:1}
+#pill{position:absolute;inset:0;display:none;align-items:center;justify-content:center;gap:8px;
+background:var(--panel);border:1px solid var(--line);border-radius:24px;font-size:22px;font-weight:800;
+padding:0 10px;font-variant-numeric:tabular-nums}
+body.mini #app{display:none}
+body.mini #pill{display:flex}
 </style>
 </head>
 <body>
-<header>
-  <div>
+<div id="app">
+  <div class="toprow">
+    <input id="q" type="search" placeholder="symbol: eva, pepe" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done">
+    <button class="chip" id="hide" aria-label="hide panel">&#8722;</button>
+  </div>
+  <div class="results" id="results"></div>
+  <div class="modes">
+    <button class="m long" data-mode="long">LONG</button>
+    <button class="m neutral" data-mode="neutral">NEUTRAL</button>
+    <button class="m short" data-mode="short">SHORT</button>
+  </div>
+  <div class="pnlbox" id="pnlbox">
     <div class="pnl" id="pnl">--</div>
     <div class="meta" id="meta">loading</div>
   </div>
-  <div style="flex:1"></div>
-  <button id="kill" class="danger">KILL</button>
-</header>
-<main>
-  <input id="q" type="search" placeholder="type symbol: pepe, eva, btc" autocomplete="off" autocapitalize="characters" spellcheck="false">
-  <div id="log"></div>
-  <div id="results"></div>
-  <div class="sel" id="sel" hidden>
-    <div class="meta">selected</div>
-    <div class="sym" id="selsym"></div>
-    <div class="modes">
-      <button data-mode="long">LONG</button>
-      <button data-mode="short">SHORT</button>
-      <button data-mode="neutral">NEUTRAL</button>
-    </div>
-  </div>
-  <div id="bots" style="display:flex;flex-direction:column;gap:6px"></div>
-</main>
-<div class="toast" id="toast"></div>
+  <button class="kill" id="kill">KILL ALL BOTS</button>
+  <div class="bots" id="bots"></div>
+  <div class="toast" id="toast"></div>
+</div>
+<div id="pill"><span id="pillpnl">--</span></div>
 <script>
-const AUTH = __AUTH__, KILL = __KILL__;
-const $ = (id) => document.getElementById(id);
-let syms = [], selected = '', busy = false;
-function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 3200); }
-function logline(msg) { $('log').textContent = msg || ''; }
+var AUTH = __AUTH__, KILLTOK = __KILL__;
+var $ = function (id) { return document.getElementById(id); };
+var syms = [], selected = "", busy = false, armed = 0, expanded = true, geo = null;
+var bridge = window.Tasker || null;
+
+function toast(msg) {
+  var t = $("toast"); t.textContent = msg; t.classList.add("on");
+  clearTimeout(toast.h); toast.h = setTimeout(function () { t.classList.remove("on"); }, 3000);
+}
 function api(path, opts) {
   opts = opts || {};
-  opts.headers = Object.assign({ 'Authorization': 'Bearer ' + (opts.kill ? KILL : AUTH), 'Content-Type': 'application/json' }, opts.headers || {});
+  opts.headers = Object.assign({ Authorization: "Bearer " + (opts.kill ? KILLTOK : AUTH), "Content-Type": "application/json" }, opts.headers || {});
   delete opts.kill;
-  return fetch(path, opts).then(async (r) => { const j = await r.json().catch(() => ({})); if (!r.ok || j.ok === false) throw new Error(j.error || ('http ' + r.status)); return j; });
+  return fetch(path, opts).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (j) {
+      if (!r.ok || j.ok === false) throw new Error(j.error || ("http " + r.status));
+      return j;
+    });
+  });
 }
+
+function overlay(cfg) {
+  try { if (bridge && bridge.updateOverlayConfig) { bridge.updateOverlayConfig(cfg); return true; } } catch (e) {}
+  return false;
+}
+function measure() { geo = { w: Math.round(window.innerWidth), h: Math.round(window.innerHeight) }; }
+function expand() {
+  expanded = true; document.body.classList.remove("mini");
+  if (geo) overlay({ x: 0, y: 0, width: geo.w, height: geo.h });
+}
+function collapse() {
+  measure(); expanded = false; document.body.classList.add("mini");
+  var w = 132, h = 48, x = Math.max(0, geo.w - w - 8), y = Math.round(geo.h * 0.11);
+  overlay({ x: x, y: y, width: w, height: h });
+}
+
 function render() {
-  const q = $('q').value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-  const box = $('results');
-  box.innerHTML = '';
-  if (!q) { logline(syms.length ? syms.length + ' symbols loaded' : ''); return; }
-  const exact = [], prefix = [], inside = [];
-  for (const s of syms) {
-    const l = s.toLowerCase();
-    if (l === q) exact.push(s); else if (l.indexOf(q) === 0) prefix.push(s); else if (l.indexOf(q) > 0) inside.push(s);
+  var q = $("q").value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  var box = $("results");
+  box.innerHTML = "";
+  if (q.length < 1) { box.classList.remove("on"); return; }
+  var exact = [], prefix = [], inside = [];
+  for (var i = 0; i < syms.length; i++) {
+    var s = syms[i], l = s.toUpperCase();
+    if (l === q) exact.push(s);
+    else if (l.indexOf(q) === 0) prefix.push(s);
+    else if (l.indexOf(q) > 0) inside.push(s);
   }
-  prefix.sort((a, b) => a.length - b.length || a.localeCompare(b));
-  inside.sort((a, b) => a.length - b.length || a.localeCompare(b));
-  const hits = exact.concat(prefix, inside).slice(0, 30);
-  logline(hits.length + ' matches of ' + syms.length);
-  for (const s of hits) {
-    const d = document.createElement('div');
-    d.className = 'row tap';
-    d.innerHTML = '<span>' + s + '</span><b>' + (s === selected ? 'chosen' : '') + '</b>';
-    d.onclick = () => { selected = s; $('selsym').textContent = s; $('sel').hidden = false; $('q').value = ''; render(); };
-    box.appendChild(d);
+  prefix.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
+  inside.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
+  var hits = exact.concat(prefix, inside).slice(0, 24);
+  for (var k = 0; k < hits.length; k++) {
+    (function (s) {
+      var d = document.createElement("div");
+      d.className = "r";
+      d.innerHTML = "<b>" + s + "</b><span>" + (s === selected ? "chosen" : "") + "</span>";
+      d.addEventListener("click", function () { pick(s); });
+      box.appendChild(d);
+    })(hits[k]);
   }
+  if (!hits.length) {
+    var e = document.createElement("div");
+    e.className = "r";
+    e.innerHTML = "<span>no match for " + q + "</span>";
+    box.appendChild(e);
+  }
+  box.classList.add("on");
 }
+function pick(sym) {
+  selected = sym;
+  $("q").value = sym;
+  $("q").blur();
+  $("results").classList.remove("on");
+  toast(sym + " selected");
+}
+
 function paint(st) {
-  const p = Number(st.combined || 0);
-  const el = $('pnl');
-  el.textContent = (p >= 0 ? '+' : '') + p.toFixed(4) + ' USDT';
-  el.className = 'pnl ' + (p >= 0 ? 'green' : 'red');
-  $('meta').textContent = st.count + ' bots | realised ' + Number(st.realised || 0).toFixed(4) + ' | ' + (st.standby ? 'STANDBY' : 'live') + (st.killing ? ' | KILLING' : '') + (st.count && st.complete ? ' | target hit' : '');
-  const bots = $('bots');
-  bots.innerHTML = '';
-  for (const b of (st.bots || [])) {
-    const d = document.createElement('div');
-    d.className = 'row';
-    const v = Number(b.pnl || 0);
-    d.innerHTML = '<span>' + b.symbol + ' <span class="meta">' + b.mode + '</span></span><b class="' + (v >= 0 ? 'green' : 'red') + '">' + (v >= 0 ? '+' : '') + v.toFixed(4) + '</b>';
-    bots.appendChild(d);
-  }
+  var p = Number(st.combined || 0);
+  var txt = (p >= 0 ? "+" : "") + p.toFixed(4);
+  $("pnl").textContent = txt + " USDT";
+  $("pnl").className = "pnl " + (p >= 0 ? "green" : "red");
+  $("pillpnl").textContent = txt;
+  $("pillpnl").className = p >= 0 ? "green" : "red";
+  $("meta").textContent = st.count + " bots | realised " + Number(st.realised || 0).toFixed(4) + " | " +
+    (st.standby ? "STANDBY" : "live") + (st.killing ? " | KILLING" : "") + (st.count && st.complete ? " | target hit" : "");
+  var bots = $("bots"), html = "";
+  (st.bots || []).forEach(function (b) {
+    var v = Number(b.pnl || 0);
+    html += "<div class=b><span>" + b.symbol + " <i>" + b.mode + "</i></span><b class=" + (v >= 0 ? "green" : "red") + ">" +
+      (v >= 0 ? "+" : "") + v.toFixed(4) + "</b></div>";
+  });
+  bots.innerHTML = html;
 }
 function refresh() {
   if (busy) return;
-  api('/status').then(paint).catch((e) => { $('meta').textContent = e.message; });
+  api("/status").then(paint).catch(function (e) { $("meta").textContent = e.message; });
 }
+
 function create(mode) {
-  if (!selected || busy) return;
-  busy = true; logline('creating ' + selected + ' ' + mode + '...');
-  api('/bots', { method: 'POST', body: JSON.stringify({ symbol: selected, mode: mode }) })
-    .then((r) => { toast(r.bot && r.bot.id ? 'bot ' + r.bot.id + ' started' : 'response ok'); logline('created ' + selected + ' ' + mode); })
-    .catch((e) => { toast(e.message); logline('failed: ' + e.message); })
-    .finally(() => { busy = false; refresh(); });
+  if (!selected) { toast("pick a symbol first"); $("q").focus(); return; }
+  if (busy) return;
+  busy = true;
+  api("/bots", { method: "POST", body: JSON.stringify({ symbol: selected, mode: mode }) })
+    .then(function (r) { toast(selected + " " + mode + ": " + (r.bot && r.bot.id ? "started" : "ok")); })
+    .catch(function (e) { toast(e.message); })
+    .then(function () { busy = false; refresh(); });
 }
-$('q').addEventListener('input', render);
-document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => create(b.dataset.mode)));
-$('kill').addEventListener('click', () => {
-  if (!confirm('Close every bot now?')) return;
-  busy = true; logline('closing all...');
-  api('/kill', { method: 'POST', kill: true, body: JSON.stringify({ reason: 'phone ui' }) })
-    .then((r) => { toast('closed ' + r.kill.closed + ', failed ' + r.kill.failed.length); logline('closed ' + r.kill.closed + ', failed ' + r.kill.failed.length); })
-    .catch((e) => { toast(e.message); logline('kill failed: ' + e.message); })
-    .finally(() => { busy = false; refresh(); });
+
+$("q").addEventListener("input", function () { if (selected && $("q").value !== selected) selected = ""; render(); });
+$("q").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); $("q").blur(); } });
+document.querySelectorAll(".m").forEach(function (b) {
+  b.addEventListener("click", function () { create(b.getAttribute("data-mode")); });
 });
-api('/symbols').then((r) => { syms = r.symbols || []; logline(syms.length + ' symbols loaded'); render(); })
-  .catch((e) => { logline('symbols failed: ' + e.message); });
+$("pnlbox").addEventListener("click", function () { $("bots").classList.toggle("on"); });
+$("hide").addEventListener("click", collapse);
+$("pill").addEventListener("click", expand);
+$("kill").addEventListener("click", function () {
+  var btn = $("kill");
+  if (!armed) {
+    armed = 1; btn.classList.add("arm"); btn.textContent = "TAP AGAIN TO KILL ALL";
+    clearTimeout(btn.t); btn.t = setTimeout(function () { armed = 0; btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS"; }, 4000);
+    return;
+  }
+  armed = 0; clearTimeout(btn.t); btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS";
+  busy = true;
+  api("/kill", { method: "POST", kill: true, body: JSON.stringify({ reason: "phone overlay" }) })
+    .then(function (r) { toast("closed " + r.kill.closed + ", failed " + r.kill.failed.length); })
+    .catch(function (e) { toast("kill failed: " + e.message); })
+    .then(function () { busy = false; refresh(); });
+});
+window.addEventListener("resize", function () { if (expanded) measure(); });
+
+measure();
+if (bridge && bridge.updateOverlayConfig) {
+  try { overlay({ x: 0, y: 0, width: geo.w, height: geo.h }); } catch (e) {}
+}
+api("/symbols").then(function (r) { syms = r.symbols || []; }).catch(function (e) { toast("symbols: " + e.message); });
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>`;
