@@ -60,6 +60,16 @@ background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding
 font-variant-numeric:tabular-nums}
 .note.ok{color:#4ade80}
 .note.bad{color:#f87171}
+.ctr{position:absolute;left:50%;top:166.3vw;transform:translateX(-50%);width:12.5vw;height:12.5vw;
+ border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:8.4vw;font-weight:900;
+ line-height:1;color:#0b0f14;background:#fff;box-shadow:0 2px 12px rgba(0,0,0,.55);
+ -webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+.ctr.press{animation:popc .3s ease}
+@keyframes popc{0%{transform:translateX(-50%) scale(.93)}55%{transform:translateX(-50%) scale(1.03)}
+ 100%{transform:translateX(-50%) scale(1)}}
+.ctr.glow{animation:glowc .55s ease-out}
+@keyframes glowc{0%{box-shadow:0 0 0 0 rgba(255,255,255,.6)}
+ 100%{box-shadow:0 0 26px 14px rgba(255,255,255,0)}}
 .m.lock{opacity:.42;filter:saturate(.5)}
 .m.press,.kill.press{animation:pop .3s ease}
 @keyframes pop{0%{transform:scale(.955)}55%{transform:scale(1.02)}100%{transform:scale(1)}}
@@ -111,6 +121,7 @@ background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-w
   </div>
   <button class="kill" id="kill">KILL ALL BOTS</button>
   <div class="note" id="note"></div>
+  <div class="ctr" id="ctr" role="button" aria-label="minimize panel">&#8722;</div>
   <div class="bots" id="bots"></div>
   <div class="toast" id="toast"></div>
 </div>
@@ -361,6 +372,7 @@ if (!PICK) {
   document.body.classList.add("overlay");
   $("symbox").addEventListener("click", openPicker);
   holdable($("hide"), destroyScene, collapsePill);
+  holdable($("ctr"), destroyScene, function () { flash($("ctr")); collapsePill(); });
   holdable($("pill"), destroyScene, function () { document.body.classList.remove("mini"); expand(); });
   document.querySelectorAll(".m").forEach(function (b) {
     b.addEventListener("click", function () { create(b.getAttribute("data-mode"), b); });
@@ -425,6 +437,20 @@ function parseThreshold(raw) {
   return n;
 }
 
+// The bot preset is env driven too: GRIDS, BAND_DOWN_PCT, BAND_UP_PCT, LEVERAGE,
+// INVESTMENT. Bad values fail the boot rather than quietly creating a bot with
+// the wrong shape.
+function num(raw, fallback, label, min, max, whole) {
+  const txt = String(raw == null ? '' : raw).trim().replace(/[,\s]/g, '');
+  if (!txt) return fallback;
+  const n = Number(txt);
+  if (!Number.isFinite(n) || n < min || n > max || (whole && !Number.isInteger(n))) {
+    throw new Error(label + ' must be ' + (whole ? 'a whole number ' : 'a number ') + min + '..' + max +
+      ', got ' + JSON.stringify(raw));
+  }
+  return n;
+}
+
 const CONFIG = {
   port: Number(process.env.PORT || 8000),
   bybitBase: process.env.BYBIT_BASE || 'https://api.bybit.com',
@@ -436,16 +462,16 @@ const CONFIG = {
   upstashUrl: process.env.UPSTASH_URL || '',
   upstashToken: process.env.UPSTASH_TOKEN || '',
   botsKey: process.env.BOTS_KEY || 'bots',
-  investment: process.env.INVESTMENT || '30',
-  leverage: process.env.LEVERAGE || '5',
-  grids: Number(process.env.GRIDS || 100),
-  downPct: Number(process.env.BAND_DOWN_PCT || 50),
-  upPct: Number(process.env.BAND_UP_PCT || 50),
-  gridType: Number(process.env.GRID_TYPE || 2),
-  mode: Number(process.env.DEFAULT_MODE || 1),
+  investment: num(process.env.INVESTMENT, 30, 'INVESTMENT', 1, 100000),
+  leverage: num(process.env.LEVERAGE, 5, 'LEVERAGE', 1, 100),
+  grids: num(process.env.GRIDS, 100, 'GRIDS', 2, 500, true),
+  downPct: num(process.env.BAND_DOWN_PCT, 50, 'BAND_DOWN_PCT', 1, 99),
+  upPct: num(process.env.BAND_UP_PCT, 50, 'BAND_UP_PCT', 1, 99),
+  gridType: num(process.env.GRID_TYPE, 2, 'GRID_TYPE', 1, 2, true),
+  mode: num(process.env.DEFAULT_MODE, 1, 'DEFAULT_MODE', 1, 3, true),
   threshold: parseThreshold(process.env.THRESHOLD),
-  maxBots: Number(process.env.MAX_BOTS || 50),
-  perSec: Number(process.env.CALLS_PER_SEC || 8),
+  maxBots: num(process.env.MAX_BOTS, 50, 'MAX_BOTS', 1, 50, true),
+  perSec: num(process.env.CALLS_PER_SEC, 8, 'CALLS_PER_SEC', 1, 10, true),
   tpPct: process.env.TAKE_PROFIT_PCT || '',
   slPct: process.env.STOP_LOSS_PCT || '',
   mock: process.env.MOCK === '1',
@@ -1065,6 +1091,10 @@ function statusBody() {
     ageMs: state.updatedAt ? Date.now() - state.updatedAt : null,
     invested: [...state.bots.values()].reduce((a, b) => a + (Number(b.investment) || 0), 0),
     threshold: CONFIG.threshold,
+    preset: {
+      grids: CONFIG.grids, leverage: CONFIG.leverage, investment: CONFIG.investment,
+      bandDownPct: CONFIG.downPct, bandUpPct: CONFIG.upPct, mode: CONFIG.mode,
+    },
     selected: state.selected,
     pickSeq: state.pickSeq,
     killing: state.killing,
@@ -1202,7 +1232,9 @@ async function boot() {
     startHeartbeat();
   }
   server.listen(CONFIG.port, '0.0.0.0', () => {
-    log('listening on :' + CONFIG.port, CONFIG.mock ? '(mock)' : '(live)', 'threshold=' + CONFIG.threshold);
+    log('listening on :' + CONFIG.port, CONFIG.mock ? '(mock)' : '(live)', 'threshold=' + CONFIG.threshold,
+    CONFIG.grids + ' grids, +/-' + Math.round(CONFIG.downPct) + '/' + Math.round(CONFIG.upPct) + '%, ' +
+    CONFIG.leverage + 'x, ' + CONFIG.investment + ' USDT');
     watchLoop();
   });
 }
