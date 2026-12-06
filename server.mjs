@@ -29,8 +29,10 @@ background:var(--panel);display:flex;align-items:center;justify-content:space-be
 padding:0 1.6vw;font-size:3.9vw;font-weight:700;overflow:hidden;white-space:nowrap}
 .symbox.off{color:#64748b;font-weight:400}
 .symbox b{font-weight:400;color:var(--dim);font-size:3.2vw;margin-left:1vw}
-.chip{width:6.6vw;height:6.6vw;flex:0 0 auto;border-radius:50%;border:1px solid var(--line);
-background:var(--panel);display:flex;align-items:center;justify-content:center;font-size:4vw;line-height:1;padding:0}
+.chip{width:6.9vw;height:6.9vw;flex:0 0 auto;border-radius:50%;border:0;
+background:#e8eef6;color:#0b0f14;display:flex;align-items:center;justify-content:center;
+font-size:4.4vw;font-weight:900;line-height:1;padding:0;box-shadow:0 1px 6px rgba(0,0,0,.45)}
+.dock{position:absolute;left:0;right:0;top:85.6vw;bottom:0;background:#06090e;border-top:1px solid rgba(255,255,255,.07);border-radius:3.4vw 3.4vw 0 0}
 .modes{position:absolute;left:1.94vw;right:1.94vw;top:87.8vw;height:9.17vw;display:flex;gap:1.39vw}
 .m{flex:1;border:0;border-radius:2.2vw;font-size:4.05vw;font-weight:800;letter-spacing:.06em;color:#fff;
 display:flex;align-items:center;justify-content:center;transition:transform .08s,filter .15s}
@@ -39,13 +41,14 @@ display:flex;align-items:center;justify-content:center;transition:transform .08s
 .m.neutral{background:var(--neutral);color:#1a1206}
 .m.short{background:var(--short)}
 .pnlbox{position:absolute;left:1.94vw;right:1.94vw;top:98.9vw;height:13.3vw;
-background:var(--panel);border:1px solid var(--line);border-radius:2vw;padding:1.4vw 2.2vw;
-display:flex;flex-direction:column;justify-content:center;gap:.4vw}
-.pnl{font-size:6.1vw;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
-.meta{font-size:3vw;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+background:transparent;border:0;padding:0 2.2vw;
+display:flex;flex-direction:column;justify-content:center;align-items:center;gap:.5vw}
+.pnl{font-size:7.2vw;font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums;text-align:center}
+.meta{font-size:3vw;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
 .kill{position:absolute;left:1.94vw;right:1.94vw;top:114.4vw;height:7.5vw;border-radius:1.8vw;
 border:1px solid #7f1d1d;background:#3b1417;color:#fecaca;font-size:3.9vw;font-weight:800;letter-spacing:.08em}
 .kill.arm{background:#b91c1c;color:#fff;border-color:#ef4444}
+.hint{position:absolute;left:0;right:0;top:128vw;text-align:center;font-size:3vw;color:#4b5b6d}
 .bots{position:absolute;left:1.94vw;right:1.94vw;top:123.6vw;max-height:52vw;overflow:auto;display:none;
 background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding:.6vw}
 .bots.on{display:block}
@@ -57,9 +60,9 @@ background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding
 background:#111827;border:1px solid var(--line);color:#fff;padding:2.2vw 4vw;border-radius:99px;
 font-size:3.4vw;opacity:0;transition:opacity .18s;pointer-events:none;text-align:center}
 .toast.on{opacity:1}
-#pill{position:absolute;inset:0;display:none;align-items:center;justify-content:center;gap:8px;
-background:var(--panel);border:1px solid var(--line);border-radius:24px;font-size:22px;font-weight:800;
-padding:0 10px;font-variant-numeric:tabular-nums}
+#pill{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+background:#0b1220;border:2px solid #38bdf8;border-radius:14px;font-size:19px;font-weight:800;
+padding:0 6px;font-variant-numeric:tabular-nums;white-space:nowrap}
 body.mini #app{display:none}
 body.mini #pill{display:flex}
 
@@ -87,6 +90,7 @@ background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-w
     <div class="symbox off" id="symbox"><span id="symname">symbol</span><b>&#9662;</b></div>
     <button class="chip" id="hide" aria-label="hide panel">&#8722;</button>
   </div>
+  <div class="dock"></div>
   <div class="modes">
     <button class="m long" data-mode="long">LONG</button>
     <button class="m neutral" data-mode="neutral">NEUTRAL</button>
@@ -97,6 +101,7 @@ background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-w
     <div class="meta" id="meta">loading</div>
   </div>
   <button class="kill" id="kill">KILL ALL BOTS</button>
+  <div class="hint" id="hint">tap the pnl for bots &middot; &#8722; hides the panel</div>
   <div class="bots" id="bots"></div>
   <div class="toast" id="toast"></div>
 </div>
@@ -144,7 +149,10 @@ function expand() {
 }
 function collapsePill() {
   measure(); document.body.classList.add("mini");
-  overlay({ x: Math.max(0, geo.w - 140), y: Math.round(geo.h * 0.11), width: 132, height: 48 });
+  overlay({
+    x: Math.round(geo.w * 0.408), y: Math.round(geo.w * 0.0917),
+    width: Math.round(geo.w * 0.40), height: Math.round(geo.w * 0.082)
+  });
 }
 
 function pickUrl() {
