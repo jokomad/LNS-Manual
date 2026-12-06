@@ -14,7 +14,7 @@ const UI_HTML = `<!doctype html>
 <meta name="theme-color" content="#000000">
 <title>GRID v3</title>
 <style>
-:root{--ink:#e8eef6;--dim:#93a1b3;--panel:rgba(13,17,23,.94);--line:rgba(255,255,255,.12);
+:root{--ink:#e8eef6;--dim:#93a1b3;--panel:#0b0f14;--line:rgba(255,255,255,.12);
 --long:#16a34a;--short:#ef4444;--neutral:#eab308;--green:#22c55e;--red:#ef4444}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;
@@ -23,33 +23,33 @@ button,input{font:inherit;color:var(--ink)}
 
 #app{position:fixed;inset:0;pointer-events:none}
 #app>*{pointer-events:auto}
-.toprow{position:absolute;left:40.8vw;top:9.17vw;width:50vw;height:6.6vw;display:flex;gap:1.1vw}
-.symbox{flex:1;min-width:0;height:100%;border:1px solid var(--line);border-radius:1.6vw;
-background:var(--panel);display:flex;align-items:center;justify-content:space-between;
-padding:0 1.6vw;font-size:3.9vw;font-weight:700;overflow:hidden;white-space:nowrap}
-.symbox.off{color:#64748b;font-weight:400}
-.symbox b{font-weight:400;color:var(--dim);font-size:3.2vw;margin-left:1vw}
+.toprow{position:absolute;left:40.8vw;right:0;top:9.17vw;height:6.9vw;display:flex;justify-content:space-between;align-items:center}
+.symbox{flex:0 0 49.6vw;height:100%;border:1px solid rgba(255,255,255,.22);border-radius:1.6vw;
+background:var(--panel);display:flex;align-items:center;justify-content:center;
+padding:0 3.4vw;font-size:4vw;font-weight:800;letter-spacing:.03em;overflow:hidden;white-space:nowrap;position:relative;
+color:#ffffff;text-shadow:0 0 8px rgba(255,255,255,.22)}
+.symbox.off{color:#64748b;font-weight:400;text-shadow:none;border-color:var(--line)}
+.symbox b{position:absolute;right:1.4vw;top:50%;transform:translateY(-50%);font-weight:400;color:#8fa0b4;font-size:3vw}
 .chip{width:6.9vw;height:6.9vw;flex:0 0 auto;border-radius:50%;border:0;
 background:#e8eef6;color:#0b0f14;display:flex;align-items:center;justify-content:center;
 font-size:4.4vw;font-weight:900;line-height:1;padding:0;box-shadow:0 1px 6px rgba(0,0,0,.45)}
-.dock{position:absolute;left:0;right:0;top:85.6vw;bottom:0;background:#06090e;border-top:1px solid rgba(255,255,255,.07);border-radius:3.4vw 3.4vw 0 0}
-.modes{position:absolute;left:1.94vw;right:1.94vw;top:87.8vw;height:9.17vw;display:flex;gap:1.39vw}
-.m{flex:1;border:0;border-radius:2.2vw;font-size:4.05vw;font-weight:800;letter-spacing:.06em;color:#fff;
+.dock{position:absolute;left:0;right:0;top:85.2vw;bottom:0;background:#06090e;border-top:1px solid rgba(255,255,255,.07);border-radius:3.4vw 3.4vw 0 0}
+.modes{position:absolute;left:1.94vw;right:1.94vw;top:87.4vw;height:10.6vw;display:flex;gap:1.39vw}
+.m{flex:1;border:0;border-radius:2.4vw;font-size:4.3vw;font-weight:800;letter-spacing:.06em;color:#fff;
 display:flex;align-items:center;justify-content:center;transition:transform .08s,filter .15s}
 .m:active{transform:scale(.97)}
 .m.long{background:var(--long)}
 .m.neutral{background:var(--neutral);color:#1a1206}
 .m.short{background:var(--short)}
-.pnlbox{position:absolute;left:1.94vw;right:1.94vw;top:98.9vw;height:13.3vw;
+.pnlbox{position:absolute;left:1.94vw;right:1.94vw;top:99.9vw;height:13.4vw;
 background:transparent;border:0;padding:0 2.2vw;
 display:flex;flex-direction:column;justify-content:center;align-items:center;gap:.5vw}
 .pnl{font-size:7.2vw;font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums;text-align:center}
 .meta{font-size:3vw;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
-.kill{position:absolute;left:1.94vw;right:1.94vw;top:114.4vw;height:7.5vw;border-radius:1.8vw;
-border:1px solid #7f1d1d;background:#3b1417;color:#fecaca;font-size:3.9vw;font-weight:800;letter-spacing:.08em}
+.kill{position:absolute;left:1.94vw;right:1.94vw;top:115.2vw;height:9.4vw;border-radius:2vw;
+border:1px solid #7f1d1d;background:#3b1417;color:#fecaca;font-size:4.4vw;font-weight:800;letter-spacing:.08em}
 .kill.arm{background:#b91c1c;color:#fff;border-color:#ef4444}
-.hint{position:absolute;left:0;right:0;top:128vw;text-align:center;font-size:3vw;color:#4b5b6d}
-.bots{position:absolute;left:1.94vw;right:1.94vw;top:123.6vw;max-height:52vw;overflow:auto;display:none;
+.bots{position:absolute;left:1.94vw;right:1.94vw;top:126.4vw;max-height:52vw;overflow:auto;display:none;
 background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding:.6vw}
 .bots.on{display:block}
 .b{display:flex;justify-content:space-between;gap:2vw;padding:1.8vw 1.6vw;font-size:3.2vw;border-radius:1.2vw}
@@ -101,7 +101,6 @@ background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-w
     <div class="meta" id="meta">loading</div>
   </div>
   <button class="kill" id="kill">KILL ALL BOTS</button>
-  <div class="hint" id="hint">tap the pnl for bots &middot; &#8722; hides the panel</div>
   <div class="bots" id="bots"></div>
   <div class="toast" id="toast"></div>
 </div>
