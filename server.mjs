@@ -12,7 +12,7 @@ const UI_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
-<title>GRID v3</title>
+<title>GRID v4</title>
 <style>
 :root{--ink:#e8eef6;--dim:#93a1b3;--panel:#0b0f14;--line:rgba(255,255,255,.12);
 --long:#16a34a;--short:#ef4444;--neutral:#eab308;--green:#22c55e;--red:#ef4444}
@@ -23,8 +23,8 @@ button,input{font:inherit;color:var(--ink)}
 
 #app{position:fixed;inset:0;pointer-events:none}
 #app>*{pointer-events:auto}
-.toprow{position:absolute;left:40.8vw;right:0;top:9.17vw;height:6.9vw;display:flex;justify-content:space-between;align-items:center}
-.symbox{flex:0 0 49.6vw;height:100%;border:1px solid rgba(255,255,255,.22);border-radius:1.6vw;
+.toprow{position:absolute;left:40.8vw;right:3.83vw;top:9.17vw;height:6.9vw;display:flex;justify-content:space-between;align-items:center}
+.symbox{flex:0 0 44.64vw;height:100%;border:1px solid rgba(255,255,255,.22);border-radius:1.6vw;
 background:var(--panel);display:flex;align-items:center;justify-content:center;
 padding:0 3.4vw;font-size:4vw;font-weight:800;letter-spacing:.03em;overflow:hidden;white-space:nowrap;position:relative;
 color:#ffffff;text-shadow:0 0 8px rgba(255,255,255,.22)}
@@ -144,16 +144,36 @@ function overlay(cfg) {
 function measure() { geo = { w: Math.round(window.innerWidth), h: Math.round(window.innerHeight) }; }
 function expand() {
   document.body.classList.remove("mini");
-  if (geo) overlay({ x: 0, y: 0, width: geo.w, height: geo.h });
+  if (geo) overlay({ x: 0, y: 0, width: geo.w, height: geo.h, configTransitionMs: 150 });
 }
 function collapsePill() {
   measure(); document.body.classList.add("mini");
   overlay({
     x: Math.round(geo.w * 0.408), y: Math.round(geo.w * 0.0917),
-    width: Math.round(geo.w * 0.40), height: Math.round(geo.w * 0.082)
+    width: Math.round(geo.w * 0.4464), height: Math.round(geo.w * 0.082),
+    configTransitionMs: 150
   });
 }
 
+function destroyScene() {
+  try { if (bridge && bridge.dismissLayout) bridge.dismissLayout("GRID BOT 5"); } catch (e) {}
+  try { if (bridge && bridge.dismissAllLayouts) bridge.dismissAllLayouts(); } catch (e) {}
+}
+function holdable(el, onHold, onTap) {
+  var timer = null, fired = false;
+  el.addEventListener("pointerdown", function () {
+    fired = false;
+    clearTimeout(timer);
+    timer = setTimeout(function () { fired = true; onHold(); }, 650);
+  });
+  ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev) {
+    el.addEventListener(ev, function () { clearTimeout(timer); });
+  });
+  el.addEventListener("click", function () {
+    if (fired) { fired = false; return; }
+    onTap();
+  });
+}
 function pickUrl() {
   var u = new URL(location.href);
   u.searchParams.set("mode", "pick");
@@ -284,8 +304,8 @@ function create(mode) {
 if (!PICK) {
   document.body.classList.add("overlay");
   $("symbox").addEventListener("click", openPicker);
-  $("hide").addEventListener("click", collapsePill);
-  $("pill").addEventListener("click", function () { document.body.classList.remove("mini"); expand(); });
+  holdable($("hide"), destroyScene, collapsePill);
+  holdable($("pill"), destroyScene, function () { document.body.classList.remove("mini"); expand(); });
   document.querySelectorAll(".m").forEach(function (b) {
     b.addEventListener("click", function () { create(b.getAttribute("data-mode")); });
   });
