@@ -179,9 +179,9 @@ function holdable(el, onHold, onTap) {
   ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev) {
     el.addEventListener(ev, function () { clearTimeout(timer); });
   });
-  el.addEventListener("click", function () {
-    if (fired) { fired = false; return; }
-    onTap();
+  el.addEventListener("click", function (e) {
+    if (fired) { fired = false; e.stopPropagation(); e.preventDefault(); return; }
+    onTap(e);
   });
 }
 function pickUrl() {
@@ -287,7 +287,8 @@ function paint(st) {
   $("pnl").className = "pnl " + (p >= 0 ? "green" : "red");
   $("pillpnl").textContent = txt;
   $("pillpnl").className = p >= 0 ? "green" : "red";
-  $("meta").textContent = st.count + " bots | realised " + Number(st.realised || 0).toFixed(4) + " | " +
+  $("meta").textContent = st.count + " bots | realised " + Number(st.realised || 0).toFixed(4) + " | tp " +
+    Number(st.threshold || 0.5).toFixed(2) + " | " +
     (st.standby ? "STANDBY" : "live") + (st.killing ? " | KILLING" : "") + (st.count && st.complete ? " | target hit" : "");
   var html = "";
   (st.bots || []).forEach(function (b) {
@@ -322,6 +323,16 @@ function flash(el) {
 function lockModes(on) {
   document.querySelectorAll(".m").forEach(function (b) { b.classList.toggle("lock", !!on); });
 }
+function cycleTarget() {
+  var ladder = [0.5, 1, 2, 3, 5];
+  api("/status").then(function (s) {
+    var cur = Number(s.threshold) || 0.5, next = null;
+    for (var i = 0; i < ladder.length; i++) { if (ladder[i] > cur + 1e-9) { next = ladder[i]; break; } }
+    if (next === null) next = ladder[0];
+    return api("/target", { method: "POST", body: JSON.stringify({ value: next }) })
+      .then(function (r) { note(stamp() + " target \u2192 " + Number(r.threshold).toFixed(2) + " USDT", "ok"); refresh(); });
+  }).catch(function (e) { note(stamp() + " target \u2192 failed: " + e.message, "bad"); });
+}
 function create(mode, el) {
   var now = Date.now();
   if (now < lockUntil) { note(stamp() + " " + mode + " ignored, " + Math.ceil((lockUntil - now) / 1000) + "s left", "bad"); return; }
@@ -355,6 +366,7 @@ if (!PICK) {
     b.addEventListener("click", function () { create(b.getAttribute("data-mode"), b); });
   });
   $("pnlbox").addEventListener("click", function () { $("bots").classList.toggle("on"); });
+  holdable($("meta"), cycleTarget, function () {});
   $("kill").addEventListener("click", function () {
     var btn = $("kill");
     flash(btn);
@@ -401,6 +413,18 @@ if (!PICK) setInterval(checkPick, 700);
 </body>
 </html>`;
 
+// THRESHOLD is USDT - "0.5", "1", "1 usdt" all work. A typo must never quietly
+// disable the kill switch, so an unparseable value fails the boot instead.
+function parseThreshold(raw) {
+  const txt = String(raw == null ? '' : raw).trim().toLowerCase().replace(/usdt/g, '').replace(/[\s,]/g, '');
+  if (!txt) return 0.5;
+  const n = Number(txt);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('THRESHOLD must be a positive USDT amount such as 0.5 or 1, got ' + JSON.stringify(raw));
+  }
+  return n;
+}
+
 const CONFIG = {
   port: Number(process.env.PORT || 8000),
   bybitBase: process.env.BYBIT_BASE || 'https://api.bybit.com',
@@ -419,7 +443,7 @@ const CONFIG = {
   upPct: Number(process.env.BAND_UP_PCT || 50),
   gridType: Number(process.env.GRID_TYPE || 2),
   mode: Number(process.env.DEFAULT_MODE || 1),
-  threshold: Number(process.env.THRESHOLD || 0.1),
+  threshold: parseThreshold(process.env.THRESHOLD),
   maxBots: Number(process.env.MAX_BOTS || 50),
   perSec: Number(process.env.CALLS_PER_SEC || 8),
   tpPct: process.env.TAKE_PROFIT_PCT || '',
@@ -860,7 +884,7 @@ async function sweep() {
         bot.status = status || bot.status;
         bot.lastOk = Date.now();
         // pnl_per is a fraction of investment with 0.01% resolution; plain pnl is
-        // rounded, which is useless when the target is 0.1 USDT across 50 bots.
+        // rounded, which is useless when the target is 0.5 USDT across 50 bots.
         const hasPer = detail.pnl_per !== undefined && detail.pnl_per !== null && String(detail.pnl_per).trim() !== '';
         const per = hasPer ? Number(detail.pnl_per) : NaN;
         const invest = Number(bot.investment || detail.total_investment || 0);
@@ -1118,6 +1142,15 @@ const server = http.createServer(async (req, res) => {
       const meta = await serial(() => createBot(symbol, body.mode));
       return json(res, 200, { ok: true, bot: meta });
     }
+    if (req.method === 'POST' && url.pathname === '/target') {
+      requireToken(req, CONFIG.auth);
+      const body = await readJson(req);
+      const v = Number(body.value);
+      if (!Number.isFinite(v) || v < 0.01 || v > 100) throw httpError(400, 'target must be 0.01..100');
+      CONFIG.threshold = round4(v);
+      log('threshold set to', CONFIG.threshold);
+      return json(res, 200, { ok: true, threshold: CONFIG.threshold });
+    }
     if (req.method === 'POST' && url.pathname === '/kill') {
       requireToken(req, CONFIG.killAuth);
       if (state.standby) throw httpError(503, 'standby: another instance holds the lease');
@@ -1126,7 +1159,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, kill: out });
     }
     if (req.method === 'GET' && url.pathname === '/') {
-      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /picked', 'POST /bots', 'POST /kill'] });
+      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /picked', 'POST /bots', 'POST /kill', 'POST /target'] });
     }
     json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
