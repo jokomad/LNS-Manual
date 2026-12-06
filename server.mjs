@@ -1091,24 +1091,27 @@ function statusBody() {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  // UptimeRobot and most uptime probes ask with HEAD; answer it exactly like GET
+  // (Node keeps the headers and drops the body for HEAD).
+  const method = req.method === 'HEAD' ? 'GET' : req.method;
   try {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS);
       return res.end();
     }
-    if (req.method === 'GET' && url.pathname === '/health') {
+    if (method === 'GET' && url.pathname === '/health') {
       return json(res, 200, { ok: true, bots: state.bots.size, killing: state.killing, standby: state.standby, updatedAt: state.updatedAt });
     }
-    if (req.method === 'GET' && url.pathname === '/status') {
+    if (method === 'GET' && url.pathname === '/status') {
       requireToken(req, CONFIG.auth);
       return json(res, 200, statusBody());
     }
-    if (req.method === 'GET' && url.pathname === '/symbols') {
+    if (method === 'GET' && url.pathname === '/symbols') {
       requireToken(req, CONFIG.auth);
       const list = await symbolList();
       return json(res, 200, { ok: true, count: list.length, symbols: list });
     }
-    if (req.method === 'GET' && url.pathname === '/ui') {
+    if (method === 'GET' && url.pathname === '/ui') {
       const t = url.searchParams.get('t') || '';
       const k = url.searchParams.get('k') || '';
       if (!CONFIG.auth || !same(t, CONFIG.auth)) return json(res, 401, { ok: false, error: 'unauthorized' });
@@ -1158,7 +1161,7 @@ const server = http.createServer(async (req, res) => {
       const out = await killAll(String(body.reason || 'manual'));
       return json(res, 200, { ok: true, kill: out });
     }
-    if (req.method === 'GET' && url.pathname === '/') {
+    if (method === 'GET' && url.pathname === '/') {
       return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /picked', 'POST /bots', 'POST /kill', 'POST /target'] });
     }
     json(res, 404, { ok: false, error: 'not found' });
