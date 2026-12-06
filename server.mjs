@@ -12,7 +12,7 @@ const UI_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
-<title>GRID v2</title>
+<title>GRID v3</title>
 <style>
 :root{--ink:#e8eef6;--dim:#93a1b3;--panel:rgba(13,17,23,.94);--line:rgba(255,255,255,.12);
 --long:#16a34a;--short:#ef4444;--neutral:#eab308;--green:#22c55e;--red:#ef4444}
@@ -20,21 +20,17 @@ const UI_HTML = `<!doctype html>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;
 font:15px/1.35 -apple-system,Roboto,system-ui,sans-serif;color:var(--ink)}
 button,input{font:inherit;color:var(--ink)}
+
 #app{position:fixed;inset:0;pointer-events:none}
 #app>*{pointer-events:auto}
 .toprow{position:absolute;left:40.8vw;top:9.17vw;width:50vw;height:6.6vw;display:flex;gap:1.1vw}
-#q{flex:1;min-width:0;height:100%;border:1px solid var(--line);border-radius:1.6vw;
-background:var(--panel);padding:0 1.6vw;font-size:3.9vw;font-weight:600;letter-spacing:.01em;outline:none}
-#q::placeholder{color:#64748b;font-weight:400}
-#q:focus{border-color:#3b82f6}
+.symbox{flex:1;min-width:0;height:100%;border:1px solid var(--line);border-radius:1.6vw;
+background:var(--panel);display:flex;align-items:center;justify-content:space-between;
+padding:0 1.6vw;font-size:3.9vw;font-weight:700;overflow:hidden;white-space:nowrap}
+.symbox.off{color:#64748b;font-weight:400}
+.symbox b{font-weight:400;color:var(--dim);font-size:3.2vw;margin-left:1vw}
 .chip{width:6.6vw;height:6.6vw;flex:0 0 auto;border-radius:50%;border:1px solid var(--line);
 background:var(--panel);display:flex;align-items:center;justify-content:center;font-size:4vw;line-height:1;padding:0}
-.results{position:absolute;left:41.1vw;top:16.6vw;width:52vw;max-height:44vw;overflow:auto;
-background:var(--panel);border:1px solid var(--line);border-radius:1.6vw;display:none;padding:.4vw}
-.results.on{display:block}
-.r{display:flex;justify-content:space-between;gap:2vw;padding:2.2vw 1.6vw;border-radius:1.2vw;font-size:3.4vw}
-.r:active{background:rgba(59,130,246,.22)}
-.r span{color:var(--dim);font-size:3vw}
 .modes{position:absolute;left:1.94vw;right:1.94vw;top:87.8vw;height:9.17vw;display:flex;gap:1.39vw}
 .m{flex:1;border:0;border-radius:2.2vw;font-size:4.05vw;font-weight:800;letter-spacing:.06em;color:#fff;
 display:flex;align-items:center;justify-content:center;transition:transform .08s,filter .15s}
@@ -66,15 +62,31 @@ background:var(--panel);border:1px solid var(--line);border-radius:24px;font-siz
 padding:0 10px;font-variant-numeric:tabular-nums}
 body.mini #app{display:none}
 body.mini #pill{display:flex}
+
+#picker{display:none}
+body.pick{background:#05070a}
+body.pick #app,body.pick #pill{display:none}
+body.pick #picker{display:flex;flex-direction:column;height:100%;padding:5vw 4vw 3vw;gap:3vw}
+.phead{display:flex;align-items:center;justify-content:space-between;font-size:4.6vw;font-weight:800}
+#pq{width:100%;height:12.5vw;border-radius:3vw;border:1px solid var(--line);background:#111a24;
+padding:0 4vw;font-size:5vw;font-weight:600;outline:none}
+#pq:focus{border-color:#3b82f6}
+#pcount{font-size:3.4vw;color:var(--dim);min-height:4vw}
+#presults{flex:1;overflow:auto;display:flex;flex-direction:column;gap:1.2vw}
+.pr{display:flex;justify-content:space-between;align-items:center;padding:3.4vw 3.6vw;border-radius:2.4vw;
+background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-weight:700}
+.pr span{font-size:3.4vw;color:var(--dim);font-weight:400}
+.pr:active{background:#1b2735}
+.pr .s{color:var(--ink);font-weight:700}
+.pfoot{font-size:3.2vw;color:var(--dim);text-align:center;padding-bottom:2vw}
 </style>
 </head>
 <body>
 <div id="app">
   <div class="toprow">
-    <input id="q" type="search" placeholder="symbol: eva, pepe" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done">
+    <div class="symbox off" id="symbox"><span id="symname">symbol</span><b>&#9662;</b></div>
     <button class="chip" id="hide" aria-label="hide panel">&#8722;</button>
   </div>
-  <div class="results" id="results"></div>
   <div class="modes">
     <button class="m long" data-mode="long">LONG</button>
     <button class="m neutral" data-mode="neutral">NEUTRAL</button>
@@ -89,14 +101,25 @@ body.mini #pill{display:flex}
   <div class="toast" id="toast"></div>
 </div>
 <div id="pill"><span id="pillpnl">--</span></div>
+
+<div id="picker">
+  <div class="phead"><span>select symbol</span><button class="chip" id="pclose">&#10005;</button></div>
+  <input id="pq" type="search" placeholder="type: eva, pepe, btc" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="search">
+  <div id="pcount"></div>
+  <div id="presults"></div>
+  <div class="pfoot">tap a symbol to choose it</div>
+</div>
 <script>
 var AUTH = __AUTH__, KILLTOK = __KILL__;
 var $ = function (id) { return document.getElementById(id); };
-var syms = [], selected = "", busy = false, armed = 0, expanded = true, geo = null;
+var PICK = location.search.indexOf("mode=pick") >= 0;
+var syms = [], selected = "", busy = false, armed = 0, geo = null;
+var pickOpened = 0, pickMisses = 0;
 var bridge = window.Tasker || null;
 
 function toast(msg) {
-  var t = $("toast"); t.textContent = msg; t.classList.add("on");
+  var t = $("toast"); if (!t) return;
+  t.textContent = msg; t.classList.add("on");
   clearTimeout(toast.h); toast.h = setTimeout(function () { t.classList.remove("on"); }, 3000);
 }
 function api(path, opts) {
@@ -110,27 +133,68 @@ function api(path, opts) {
     });
   });
 }
-
 function overlay(cfg) {
   try { if (bridge && bridge.updateOverlayConfig) { bridge.updateOverlayConfig(cfg); return true; } } catch (e) {}
   return false;
 }
 function measure() { geo = { w: Math.round(window.innerWidth), h: Math.round(window.innerHeight) }; }
 function expand() {
-  expanded = true; document.body.classList.remove("mini");
+  document.body.classList.remove("mini");
   if (geo) overlay({ x: 0, y: 0, width: geo.w, height: geo.h });
 }
-function collapse() {
-  measure(); expanded = false; document.body.classList.add("mini");
-  var w = 132, h = 48, x = Math.max(0, geo.w - w - 8), y = Math.round(geo.h * 0.11);
-  overlay({ x: x, y: y, width: w, height: h });
+function collapsePill() {
+  measure(); document.body.classList.add("mini");
+  overlay({ x: Math.max(0, geo.w - 140), y: Math.round(geo.h * 0.11), width: 132, height: 48 });
 }
 
-function render() {
-  var q = $("q").value.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  var box = $("results");
-  box.innerHTML = "";
-  if (q.length < 1) { box.classList.remove("on"); return; }
+function pickUrl() {
+  var u = new URL(location.href);
+  u.searchParams.set("mode", "pick");
+  return u.toString();
+}
+function pickLayout() {
+  return {
+    name: "GRID PICK",
+    defaultDisplayMode: "Fullscreen",
+    root: {
+      type: "Box", id: "pickroot",
+      modifiers: [{ type: "Background", color: "#05070a" }, { type: "FillSize" }],
+      children: [{
+        type: "WebView", id: "pickui", content: pickUrl(), jsBridgeEnabled: "true",
+        useWideViewPort: "true", loadWithOverviewMode: "true",
+        modifiers: [{ type: "FillSize" }]
+      }]
+    }
+  };
+}
+function openPicker() {
+  if (!bridge || !bridge.showLayout) { toast("picker needs the Tasker bridge"); return; }
+  measure();
+  pickOpened = Date.now();
+  pickMisses = 0;
+  overlay({ x: 0, y: 0, width: 2, height: 2 });
+  try { bridge.showLayout({ id: "GRID PICK", mode: "Fullscreen", layoutJson: pickLayout() }); }
+  catch (e) { pickOpened = 0; expand(); toast("picker failed: " + e.message); }
+}
+function checkPick() {
+  if (!pickOpened) return;
+  if (Date.now() - pickOpened < 2500) return;
+  var alive = false;
+  try { alive = bridge && bridge.isLayoutActive ? bridge.isLayoutActive("GRID PICK") : false; } catch (e) {}
+  pickMisses = alive ? 0 : pickMisses + 1;
+  if (pickMisses >= 2 || Date.now() - pickOpened > 180000) { pickOpened = 0; pickMisses = 0; expand(); }
+}
+function dismissPicker() {
+  try {
+    if (bridge && bridge.dismissLayout) bridge.dismissLayout("GRID PICK");
+    else if (bridge && bridge.dismissAllLayouts) bridge.dismissAllLayouts();
+    else window.close();
+  } catch (e) {}
+}
+
+function filter(q) {
+  q = String(q || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!q) return [];
   var exact = [], prefix = [], inside = [];
   for (var i = 0; i < syms.length; i++) {
     var s = syms[i], l = s.toUpperCase();
@@ -140,33 +204,36 @@ function render() {
   }
   prefix.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
   inside.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
-  var hits = exact.concat(prefix, inside).slice(0, 24);
-  for (var k = 0; k < hits.length; k++) {
+  return exact.concat(prefix, inside).slice(0, 60);
+}
+function paintPicker() {
+  var hits = filter($("pq").value);
+  var box = $("presults");
+  box.innerHTML = "";
+  $("pcount").textContent = $("pq").value ? hits.length + " matches of " + syms.length : syms.length + " symbols";
+  for (var i = 0; i < hits.length; i++) {
     (function (s) {
       var d = document.createElement("div");
-      d.className = "r";
-      d.innerHTML = "<b>" + s + "</b><span>" + (s === selected ? "chosen" : "") + "</span>";
-      d.addEventListener("click", function () { pick(s); });
+      d.className = "pr";
+      d.innerHTML = '<span class="s">' + s + '</span><span>' + (s === selected ? "chosen" : "") + '</span>';
+      d.addEventListener("click", function () { choose(s); });
       box.appendChild(d);
-    })(hits[k]);
+    })(hits[i]);
   }
-  if (!hits.length) {
-    var e = document.createElement("div");
-    e.className = "r";
-    e.innerHTML = "<span>no match for " + q + "</span>";
-    box.appendChild(e);
-  }
-  box.classList.add("on");
 }
-function pick(sym) {
-  selected = sym;
-  $("q").value = sym;
-  $("q").blur();
-  $("results").classList.remove("on");
-  toast(sym + " selected");
+function choose(sym) {
+  if (busy) return;
+  busy = true;
+  api("/select", { method: "POST", body: JSON.stringify({ symbol: sym }) })
+    .then(function () { selected = sym; dismissPicker(); })
+    .catch(function (e) { toast(e.message); })
+    .then(function () { busy = false; });
 }
 
 function paint(st) {
+  selected = st.selected || selected;
+  $("symname").textContent = selected || "symbol";
+  $("symbox").classList.toggle("off", !selected);
   var p = Number(st.combined || 0);
   var txt = (p >= 0 ? "+" : "") + p.toFixed(4);
   $("pnl").textContent = txt + " USDT";
@@ -175,21 +242,20 @@ function paint(st) {
   $("pillpnl").className = p >= 0 ? "green" : "red";
   $("meta").textContent = st.count + " bots | realised " + Number(st.realised || 0).toFixed(4) + " | " +
     (st.standby ? "STANDBY" : "live") + (st.killing ? " | KILLING" : "") + (st.count && st.complete ? " | target hit" : "");
-  var bots = $("bots"), html = "";
+  var html = "";
   (st.bots || []).forEach(function (b) {
     var v = Number(b.pnl || 0);
     html += "<div class=b><span>" + b.symbol + " <i>" + b.mode + "</i></span><b class=" + (v >= 0 ? "green" : "red") + ">" +
       (v >= 0 ? "+" : "") + v.toFixed(4) + "</b></div>";
   });
-  bots.innerHTML = html;
+  $("bots").innerHTML = html;
 }
 function refresh() {
-  if (busy) return;
-  api("/status").then(paint).catch(function (e) { $("meta").textContent = e.message; });
+  api("/status").then(paint).catch(function (e) { if (!PICK) $("meta").textContent = e.message; });
 }
 
 function create(mode) {
-  if (!selected) { toast("pick a symbol first"); $("q").focus(); return; }
+  if (!selected) { toast("pick a symbol first"); openPicker(); return; }
   if (busy) return;
   busy = true;
   api("/bots", { method: "POST", body: JSON.stringify({ symbol: selected, mode: mode }) })
@@ -198,37 +264,49 @@ function create(mode) {
     .then(function () { busy = false; refresh(); });
 }
 
-$("q").addEventListener("input", function () { if (selected && $("q").value !== selected) selected = ""; render(); });
-$("q").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); $("q").blur(); } });
-document.querySelectorAll(".m").forEach(function (b) {
-  b.addEventListener("click", function () { create(b.getAttribute("data-mode")); });
-});
-$("pnlbox").addEventListener("click", function () { $("bots").classList.toggle("on"); });
-$("hide").addEventListener("click", collapse);
-$("pill").addEventListener("click", expand);
-$("kill").addEventListener("click", function () {
-  var btn = $("kill");
-  if (!armed) {
-    armed = 1; btn.classList.add("arm"); btn.textContent = "TAP AGAIN TO KILL ALL";
-    clearTimeout(btn.t); btn.t = setTimeout(function () { armed = 0; btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS"; }, 4000);
-    return;
-  }
-  armed = 0; clearTimeout(btn.t); btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS";
-  busy = true;
-  api("/kill", { method: "POST", kill: true, body: JSON.stringify({ reason: "phone overlay" }) })
-    .then(function (r) { toast("closed " + r.kill.closed + ", failed " + r.kill.failed.length); })
-    .catch(function (e) { toast("kill failed: " + e.message); })
-    .then(function () { busy = false; refresh(); });
-});
-window.addEventListener("resize", function () { if (expanded) measure(); });
-
-measure();
-if (bridge && bridge.updateOverlayConfig) {
-  try { overlay({ x: 0, y: 0, width: geo.w, height: geo.h }); } catch (e) {}
+if (!PICK) {
+  document.body.classList.add("overlay");
+  $("symbox").addEventListener("click", openPicker);
+  $("hide").addEventListener("click", collapsePill);
+  $("pill").addEventListener("click", function () { document.body.classList.remove("mini"); expand(); });
+  document.querySelectorAll(".m").forEach(function (b) {
+    b.addEventListener("click", function () { create(b.getAttribute("data-mode")); });
+  });
+  $("pnlbox").addEventListener("click", function () { $("bots").classList.toggle("on"); });
+  $("kill").addEventListener("click", function () {
+    var btn = $("kill");
+    if (!armed) {
+      armed = 1; btn.classList.add("arm"); btn.textContent = "TAP AGAIN TO KILL ALL";
+      clearTimeout(btn.t); btn.t = setTimeout(function () { armed = 0; btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS"; }, 4000);
+      return;
+    }
+    armed = 0; clearTimeout(btn.t); btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS";
+    busy = true;
+    api("/kill", { method: "POST", kill: true, body: JSON.stringify({ reason: "phone overlay" }) })
+      .then(function (r) { toast("closed " + r.kill.closed + ", failed " + r.kill.failed.length); })
+      .catch(function (e) { toast("kill failed: " + e.message); })
+      .then(function () { busy = false; refresh(); });
+  });
+  window.addEventListener("resize", function () { if (!pickOpened && !document.body.classList.contains("mini")) measure(); });
+  measure();
+  if (bridge && bridge.updateOverlayConfig) { try { overlay({ x: 0, y: 0, width: geo.w, height: geo.h }); } catch (e) {} }
+} else {
+  document.body.classList.add("pick");
+  $("pq").addEventListener("input", paintPicker);
+  var pre = new URL(location.href).searchParams.get("q");
+  if (pre) $("pq").value = pre;
+  $("pclose").addEventListener("click", dismissPicker);
+  $("pq").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); var hits = filter($("pq").value); if (hits.length) choose(hits[0]); }
+  });
 }
-api("/symbols").then(function (r) { syms = r.symbols || []; }).catch(function (e) { toast("symbols: " + e.message); });
+
+api("/symbols").then(function (r) { syms = r.symbols || []; if (PICK) { paintPicker(); if ($("pq").value) paintPicker(); } })
+  .catch(function (e) { toast("symbols: " + e.message); });
 refresh();
 setInterval(refresh, 3000);
+if (PICK) setTimeout(function () { try { $("pq").focus(); } catch (e) {} }, 250);
+if (!PICK) setInterval(checkPick, 700);
 </script>
 </body>
 </html>`;
@@ -287,6 +365,7 @@ const state = {
   killing: false,
   killQueued: false,
   lastKill: null,
+  selected: '',
   standby: false,
   lockHolder: null,
   startedAt: Date.now(),
@@ -614,6 +693,7 @@ async function createBot(symbol, modeName) {
       (check ? ' check=' + check : '') + (result.debug_msg ? ' ' + result.debug_msg : ''));
   }
 
+  state.selected = symbol;
   const meta = { id: botId, symbol, mode, investment: body.total_investment, created_at: new Date().toISOString() };
   state.bots.set(meta.id, { ...meta, pnl: null, status: 'new', lastOk: 0, unsynced: false, createdMs: Date.now() });
   if (state.killing) {
@@ -870,6 +950,7 @@ function statusBody() {
     ageMs: state.updatedAt ? Date.now() - state.updatedAt : null,
     invested: [...state.bots.values()].reduce((a, b) => a + (Number(b.investment) || 0), 0),
     threshold: CONFIG.threshold,
+    selected: state.selected,
     killing: state.killing,
     standby: state.standby,
     lockHolder: state.lockHolder,
@@ -919,6 +1000,18 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { ...CORS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(html) });
       return res.end(html);
     }
+    if (req.method === 'POST' && url.pathname === '/select') {
+      requireToken(req, CONFIG.auth);
+      const body = await readJson(req);
+      const symbol = String(body.symbol || '').toUpperCase();
+      if (!/^[A-Z0-9]{2,20}$/.test(symbol)) throw httpError(400, 'bad symbol');
+      // Only symbols this account can actually trade; the picker list is the same
+      // one the page searched, so a hit here means the create will not 404.
+      const list = await symbolList();
+      if (list.length && !list.includes(symbol)) throw httpError(404, 'unknown symbol ' + symbol);
+      state.selected = symbol;
+      return json(res, 200, { ok: true, selected: symbol });
+    }
     if (req.method === 'POST' && url.pathname === '/bots') {
       requireToken(req, CONFIG.auth);
       if (state.standby) throw httpError(503, 'standby: another instance holds the lease');
@@ -935,7 +1028,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, kill: out });
     }
     if (req.method === 'GET' && url.pathname === '/') {
-      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /bots', 'POST /kill'] });
+      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /bots', 'POST /kill'] });
     }
     json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
