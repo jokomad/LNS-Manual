@@ -114,7 +114,7 @@ var AUTH = __AUTH__, KILLTOK = __KILL__;
 var $ = function (id) { return document.getElementById(id); };
 var PICK = location.search.indexOf("mode=pick") >= 0;
 var syms = [], selected = "", busy = false, armed = 0, geo = null;
-var pickOpened = 0, pickMisses = 0;
+var pickOpened = 0, pickMisses = 0, pickSeq0 = null;
 var bridge = window.Tasker || null;
 
 function toast(msg) {
@@ -172,9 +172,15 @@ function openPicker() {
   measure();
   pickOpened = Date.now();
   pickMisses = 0;
+  pickSeq0 = null;
   overlay({ x: 0, y: 0, width: 2, height: 2 });
-  try { bridge.showLayout({ id: "GRID PICK", mode: "Fullscreen", layoutJson: pickLayout() }); }
-  catch (e) { pickOpened = 0; expand(); toast("picker failed: " + e.message); }
+  var cfg = { id: "GRID PICK", mode: "Fullscreen", layoutJson: JSON.stringify(pickLayout()) };
+  try {
+    bridge.showLayout(cfg);
+  } catch (e1) {
+    try { bridge.showLayout(JSON.stringify(cfg)); }
+    catch (e2) { pickOpened = 0; expand(); toast("picker failed: " + (e2.message || e1.message)); }
+  }
 }
 function checkPick() {
   if (!pickOpened) return;
@@ -232,6 +238,10 @@ function choose(sym) {
 
 function paint(st) {
   selected = st.selected || selected;
+  if (pickOpened && pickSeq0 === null && typeof st.pickSeq === "number") pickSeq0 = st.pickSeq;
+  if (pickOpened && pickSeq0 !== null && st.pickSeq !== pickSeq0) {
+    pickOpened = 0; pickMisses = 0; expand();
+  }
   $("symname").textContent = selected || "symbol";
   $("symbox").classList.toggle("off", !selected);
   var p = Number(st.combined || 0);
@@ -295,7 +305,9 @@ if (!PICK) {
   $("pq").addEventListener("input", paintPicker);
   var pre = new URL(location.href).searchParams.get("q");
   if (pre) $("pq").value = pre;
-  $("pclose").addEventListener("click", dismissPicker);
+  $("pclose").addEventListener("click", function () {
+    api("/picked", { method: "POST", body: "{}" }).catch(function () {}).then(dismissPicker);
+  });
   $("pq").addEventListener("keydown", function (e) {
     if (e.key === "Enter") { e.preventDefault(); var hits = filter($("pq").value); if (hits.length) choose(hits[0]); }
   });
@@ -366,6 +378,7 @@ const state = {
   killQueued: false,
   lastKill: null,
   selected: '',
+  pickSeq: 0,
   standby: false,
   lockHolder: null,
   startedAt: Date.now(),
@@ -951,6 +964,7 @@ function statusBody() {
     invested: [...state.bots.values()].reduce((a, b) => a + (Number(b.investment) || 0), 0),
     threshold: CONFIG.threshold,
     selected: state.selected,
+    pickSeq: state.pickSeq,
     killing: state.killing,
     standby: state.standby,
     lockHolder: state.lockHolder,
@@ -1010,7 +1024,13 @@ const server = http.createServer(async (req, res) => {
       const list = await symbolList();
       if (list.length && !list.includes(symbol)) throw httpError(404, 'unknown symbol ' + symbol);
       state.selected = symbol;
-      return json(res, 200, { ok: true, selected: symbol });
+      state.pickSeq++;
+      return json(res, 200, { ok: true, selected: symbol, pickSeq: state.pickSeq });
+    }
+    if (req.method === 'POST' && url.pathname === '/picked') {
+      requireToken(req, CONFIG.auth);
+      state.pickSeq++;
+      return json(res, 200, { ok: true, pickSeq: state.pickSeq, selected: state.selected });
     }
     if (req.method === 'POST' && url.pathname === '/bots') {
       requireToken(req, CONFIG.auth);
@@ -1028,7 +1048,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, kill: out });
     }
     if (req.method === 'GET' && url.pathname === '/') {
-      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /bots', 'POST /kill'] });
+      return json(res, 200, { service: 'grid-bot', docs: ['GET /health', 'GET /status', 'GET /symbols', 'GET /ui?t=..&k=..', 'POST /select', 'POST /picked', 'POST /bots', 'POST /kill'] });
     }
     json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
