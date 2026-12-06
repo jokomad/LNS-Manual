@@ -56,6 +56,15 @@ background:var(--panel);border:1px solid var(--line);border-radius:1.8vw;padding
 .b+.b{border-top:1px solid rgba(255,255,255,.06)}
 .b i{color:var(--dim);font-style:normal}
 .green{color:var(--green)}.red{color:var(--red)}
+.note{position:absolute;left:0;right:0;top:127.4vw;text-align:center;font-size:3.3vw;color:#8aa0b6;
+font-variant-numeric:tabular-nums}
+.note.ok{color:#4ade80}
+.note.bad{color:#f87171}
+.m.lock{opacity:.42;filter:saturate(.5)}
+.m.press,.kill.press{animation:pop .3s ease}
+@keyframes pop{0%{transform:scale(.955)}55%{transform:scale(1.02)}100%{transform:scale(1)}}
+.glow{animation:glow .55s ease-out}
+@keyframes glow{0%{box-shadow:0 0 0 0 rgba(255,255,255,.6)}100%{box-shadow:0 0 26px 14px rgba(255,255,255,0)}}
 .toast{position:absolute;left:50%;top:21vw;z-index:9;transform:translateX(-50%);max-width:86vw;
 background:#111827;border:1px solid var(--line);color:#fff;padding:2.2vw 4vw;border-radius:99px;
 font-size:3.4vw;opacity:0;transition:opacity .18s;pointer-events:none;text-align:center}
@@ -101,6 +110,7 @@ background:#111a24;border:1px solid rgba(255,255,255,.06);font-size:4.6vw;font-w
     <div class="meta" id="meta">loading</div>
   </div>
   <button class="kill" id="kill">KILL ALL BOTS</button>
+  <div class="note" id="note"></div>
   <div class="bots" id="bots"></div>
   <div class="toast" id="toast"></div>
 </div>
@@ -291,13 +301,48 @@ function refresh() {
   api("/status").then(paint).catch(function (e) { if (!PICK) $("meta").textContent = e.message; });
 }
 
-function create(mode) {
+var LOCK_MS = 3000, lockUntil = 0;
+function stamp() {
+  var d = new Date();
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map(function (n) { return (n < 10 ? "0" : "") + n; }).join(":");
+}
+function note(msg, cls) {
+  var n = $("note"); if (!n) return;
+  n.textContent = msg;
+  n.className = "note" + (cls ? " " + cls : "");
+}
+function flash(el) {
+  if (!el) return;
+  el.classList.remove("press", "glow");
+  void el.offsetWidth;
+  el.classList.add("press", "glow");
+  setTimeout(function () { el.classList.remove("press", "glow"); }, 620);
+}
+function lockModes(on) {
+  document.querySelectorAll(".m").forEach(function (b) { b.classList.toggle("lock", !!on); });
+}
+function create(mode, el) {
+  var now = Date.now();
+  if (now < lockUntil) { note(stamp() + " " + mode + " ignored, " + Math.ceil((lockUntil - now) / 1000) + "s left", "bad"); return; }
   if (!selected) { toast("pick a symbol first"); openPicker(); return; }
   if (busy) return;
+  flash(el);
+  lockUntil = now + LOCK_MS;
+  lockModes(true);
+  setTimeout(function () { lockModes(false); }, LOCK_MS);
+  note(stamp() + " " + mode + " pressed");
   busy = true;
   api("/bots", { method: "POST", body: JSON.stringify({ symbol: selected, mode: mode }) })
-    .then(function (r) { toast(selected + " " + mode + ": " + (r.bot && r.bot.id ? "started" : "ok")); })
-    .catch(function (e) { toast(e.message); })
+    .then(function (r) {
+      var ok = r.bot && r.bot.id;
+      note(stamp() + " " + mode + " \u2192 " + (ok ? "bot " + r.bot.id : "accepted"), "ok");
+      toast(selected + " " + mode + ": " + (ok ? "started" : "ok"));
+    })
+    .catch(function (e) {
+      note(stamp() + " " + mode + " \u2192 failed: " + e.message, "bad");
+      toast(e.message);
+    })
     .then(function () { busy = false; refresh(); });
 }
 
@@ -307,21 +352,27 @@ if (!PICK) {
   holdable($("hide"), destroyScene, collapsePill);
   holdable($("pill"), destroyScene, function () { document.body.classList.remove("mini"); expand(); });
   document.querySelectorAll(".m").forEach(function (b) {
-    b.addEventListener("click", function () { create(b.getAttribute("data-mode")); });
+    b.addEventListener("click", function () { create(b.getAttribute("data-mode"), b); });
   });
   $("pnlbox").addEventListener("click", function () { $("bots").classList.toggle("on"); });
   $("kill").addEventListener("click", function () {
     var btn = $("kill");
+    flash(btn);
     if (!armed) {
       armed = 1; btn.classList.add("arm"); btn.textContent = "TAP AGAIN TO KILL ALL";
+      note(stamp() + " kill pressed \u2192 tap again", "bad");
       clearTimeout(btn.t); btn.t = setTimeout(function () { armed = 0; btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS"; }, 4000);
       return;
     }
     armed = 0; clearTimeout(btn.t); btn.classList.remove("arm"); btn.textContent = "KILL ALL BOTS";
     busy = true;
+    note(stamp() + " killing all bots...");
     api("/kill", { method: "POST", kill: true, body: JSON.stringify({ reason: "phone overlay" }) })
-      .then(function (r) { toast("closed " + r.kill.closed + ", failed " + r.kill.failed.length); })
-      .catch(function (e) { toast("kill failed: " + e.message); })
+      .then(function (r) {
+        note(stamp() + " kill \u2192 closed " + r.kill.closed + ", failed " + r.kill.failed.length, r.kill.failed.length ? "bad" : "ok");
+        toast("closed " + r.kill.closed + ", failed " + r.kill.failed.length);
+      })
+      .catch(function (e) { note(stamp() + " kill \u2192 failed: " + e.message, "bad"); toast("kill failed: " + e.message); })
       .then(function () { busy = false; refresh(); });
   });
   window.addEventListener("resize", function () { if (!pickOpened && !document.body.classList.contains("mini")) measure(); });
